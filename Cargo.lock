@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "markdown_studio"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "comrak",
  "criterion",

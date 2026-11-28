@@ -25,11 +25,6 @@ jobs:
               Markdown-Studio-windows-x86_64.zip
               Markdown-Studio-windows-x86_64.exe
               Markdown-Studio-windows-x86_64.exe.sha256
-          - os: ubuntu-latest
-            target: linux-x86_64
-            asset: |
-              Markdown-Studio-linux-x86_64.tar.gz
-              Markdown-Studio-linux-x86_64.tar.gz.sha256
           - os: macos-latest
             target: macos-universal
             asset: |
@@ -46,24 +41,6 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libssl-dev \
-            libgtk-3-dev \
-            libatk1.0-dev \
-            libgdk-pixbuf-2.0-dev \
-            libpango1.0-dev \
-            libcairo2-dev \
-            fonts-dejavu-core \
-            fonts-liberation
-
       - name: Build Windows release
         if: runner.os == 'Windows'
         shell: pwsh
@@ -76,16 +53,6 @@ jobs:
           Compress-Archive -Path "dist\*" -DestinationPath "Markdown-Studio-${{ matrix.target }}.zip"
           $hash = (Get-FileHash "Markdown-Studio-${{ matrix.target }}.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  Markdown-Studio-${{ matrix.target }}.exe" | Out-File -Encoding ascii -NoNewline "Markdown-Studio-${{ matrix.target }}.exe.sha256"
-
-      - name: Build Linux release
-        if: runner.os == 'Linux'
-        run: |
-          cargo build --release
-          mkdir -p dist
-          cp target/release/markdown_studio dist/markdown_studio
-          cp LICENSE dist/LICENSE
-          tar -czf "Markdown-Studio-${{ matrix.target }}.tar.gz" -C dist .
-          sha256sum "Markdown-Studio-${{ matrix.target }}.tar.gz" > "Markdown-Studio-${{ matrix.target }}.tar.gz.sha256"
 
       - name: Build macOS universal release
         if: runner.os == 'macOS'
@@ -106,4 +73,73 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ matrix.asset }}
+          generate_release_notes: true
+
+  build-linux:
+    name: Build (linux-x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Install Linux system dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            curl \
+            ca-certificates \
+            git \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            libatk1.0-dev \
+            libgdk-pixbuf-2.0-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            fonts-dejavu-core \
+            fonts-liberation
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release
+        run: |
+          cargo build --release
+          max_glibc="$(readelf --version-info target/release/markdown_studio | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n 1 || true)"
+          echo "Maximum required GLIBC symbol version: ${max_glibc:-none}"
+          if [ -n "$max_glibc" ]; then
+            max_ver="${max_glibc#GLIBC_}"
+            highest="$(printf '2.35\n%s\n' "$max_ver" | sort -V | tail -n 1)"
+            if [ "$highest" != "2.35" ]; then
+              echo "::error::Binary requires $max_glibc, which exceeds Ubuntu 22.04 GLIBC 2.35 baseline"
+              exit 1
+            fi
+          fi
+          mkdir -p dist
+          cp target/release/markdown_studio dist/markdown_studio
+          cp LICENSE dist/LICENSE
+          tar -czf "Markdown-Studio-linux-x86_64.tar.gz" -C dist .
+          sha256sum "Markdown-Studio-linux-x86_64.tar.gz" > "Markdown-Studio-linux-x86_64.tar.gz.sha256"
+
+      - name: Upload release artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Markdown-Studio-linux-x86_64.tar.gz
+            Markdown-Studio-linux-x86_64.tar.gz.sha256
           generate_release_notes: true

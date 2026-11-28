@@ -5,6 +5,11 @@ For architecture, features, shortcuts, and build instructions, see [README.md](R
 
 ---
 
+### `v0.8.10` (2026-11-29) — Linux Release GLIBC 2.35 Compatibility Fix
+- **Linux Release Compatibility (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**:
+  - Fixed `libm.so.6: version 'GLIBC_2.43' not found` (issue #4) on Ubuntu 24.04 LTS and other Linux distributions by building Linux `x86_64` release binaries inside an `ubuntu:22.04` container (`GLIBC <= 2.35`) instead of `ubuntu-latest` (which now resolves to Ubuntu 26.04 / `GLIBC 2.43`).
+  - Enforced an automated `readelf --version-info` `GLIBC <= 2.35` symbol-version ceiling check in both `.github/workflows/release.yml` and the new `linux-compat` job in `.github/workflows/ci.yml`.
+
 ### `v0.8.9` (2026-11-28) — Parser/Updater Hardening, WYSIWYG/BiDi/Export Parity & UI-Thread Isolation
 - **Subsystem Resilience & Crash/DoS Hardening (`src/document/mermaid.rs`, `src/document/math.rs`, `src/document/calc.rs`)**:
   - Guarded Mermaid CSS hex color slicing (`is_ascii()`) and subgraph bracket ordering (`b_open + 1 <= b_close`), capped Cartesian `&` edges (`MAX_MERMAID_EDGES = 4_096`) and subgraph depth/count (`MAX_MERMAID_SUBGRAPHS = 256`), and rejected non-finite (`inf`/`NaN`) pie values.

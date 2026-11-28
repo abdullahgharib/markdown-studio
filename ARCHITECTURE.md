@@ -1,6 +1,6 @@
 # Architecture & Internals
 
-**Markdown Studio** (`markdown_studio` v`0.8.9`) is a native desktop Markdown reader and studio editor written in Rust with `eframe`/`egui`, `ropey`, `comrak`, `memchr`, and `regex`.
+**Markdown Studio** (`markdown_studio` v`0.8.10`) is a native desktop Markdown reader and studio editor written in Rust with `eframe`/`egui`, `ropey`, `comrak`, `memchr`, and `regex`.
 
 ---
 

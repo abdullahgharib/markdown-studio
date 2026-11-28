@@ -7,7 +7,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#installation)
 [![CI](https://github.com/abdullahgharib/markdown-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/abdullahgharib/markdown-studio/actions/workflows/ci.yml)
 
-**Current Version:** `0.8.9` (`markdown_studio`)
+**Current Version:** `0.8.10` (`markdown_studio`)
 
 ---
 
@@ -85,7 +85,7 @@ Most modern Markdown editors bundle a full Chromium browser via Electron, consum
 ## Installation
 
 ### Prebuilt Binaries (Recommended)
-Download the latest release for **Windows**, **Linux**, or **macOS** from [GitHub Releases](../../releases).
+Download the latest release for **Windows**, **Linux**, or **macOS** from [GitHub Releases](../../releases). Prebuilt Linux `x86_64` binaries are built against Ubuntu 22.04 (`GLIBC 2.35+`) for compatibility across Ubuntu 22.04/24.04/26.04, Debian 12+, Fedora, Arch, and other modern distributions.
 
 ### Build from Source
 
