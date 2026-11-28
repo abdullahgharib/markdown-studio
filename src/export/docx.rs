@@ -396,6 +396,43 @@ fn has_2d_math_command(latex: &str) -> bool {
     .any(|kw| latex.contains(kw))
 }
 
+fn append_paragraph_block(
+    docx: Docx,
+    ctx: &mut DocxCtx,
+    runs: &[InlineRun],
+    alignment: BlockAlignment,
+    indent_level: u8,
+    direction: TextDirection,
+    in_quote: bool,
+) -> Docx {
+    let base_dir = ctx.base_dir.clone();
+    let mut p = configure_paragraph_layout(
+        Paragraph::new().line_spacing(DocxLineSpacing::new().line(276).after(120)),
+        alignment,
+        indent_level,
+        direction,
+        in_quote,
+    );
+    let color = if in_quote { Some("4A5568") } else { None };
+    for r in runs {
+        let mut adjusted = r.clone();
+        if in_quote && adjusted.image_url.is_none() {
+            adjusted.italic = true;
+        }
+        p = add_inline_run_to_paragraph(
+            p,
+            &adjusted,
+            22,
+            false,
+            color,
+            base_dir.as_deref(),
+            &ctx.bookmarks,
+            &mut ctx.image_cache,
+        );
+    }
+    docx.add_paragraph(p)
+}
+
 fn append_block(
     mut docx: Docx,
     ctx: &mut DocxCtx,
@@ -478,35 +515,50 @@ fn append_block(
             direction,
             ..
         } => {
-            let mut p = configure_paragraph_layout(
-                Paragraph::new().line_spacing(DocxLineSpacing::new().line(276).after(120)),
+            docx = append_paragraph_block(
+                docx,
+                ctx,
+                runs,
                 *alignment,
                 *indent_level,
                 *direction,
                 in_quote,
             );
-            let color = if in_quote { Some("4A5568") } else { None };
-            for r in runs {
-                let mut adjusted = r.clone();
-                if in_quote && adjusted.image_url.is_none() {
-                    adjusted.italic = true;
-                }
-                p = add_inline_run_to_paragraph(
-                    p,
-                    &adjusted,
-                    22,
-                    false,
-                    color,
-                    base_dir.as_deref(),
-                    &ctx.bookmarks,
-                    &mut ctx.image_cache,
-                );
-            }
-            docx = docx.add_paragraph(p);
         }
-        DocBlock::BlockQuote { blocks, .. } => {
+        DocBlock::BlockQuote {
+            blocks,
+            indent_level,
+            direction,
+            ..
+        } => {
             for inner in blocks {
-                docx = append_block(docx, ctx, inner, list_depth, true);
+                match inner {
+                    DocBlock::Paragraph {
+                        runs,
+                        alignment,
+                        indent_level: inner_indent,
+                        direction: inner_dir,
+                        ..
+                    } => {
+                        let eff_dir = if *direction == TextDirection::Rtl {
+                            TextDirection::Rtl
+                        } else {
+                            *inner_dir
+                        };
+                        docx = append_paragraph_block(
+                            docx,
+                            ctx,
+                            runs,
+                            *alignment,
+                            inner_indent.saturating_add(*indent_level),
+                            eff_dir,
+                            true,
+                        );
+                    }
+                    _ => {
+                        docx = append_block(docx, ctx, inner, list_depth, true);
+                    }
+                }
             }
         }
         DocBlock::CodeBlock { info, code, .. } => {
@@ -802,9 +854,13 @@ fn build_docx_table(
         for c in 0..cols {
             let runs = header.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
             let align = to_docx_align(alignments.get(c).copied().unwrap_or(TableAlign::None));
+            let cell_dir = crate::document::unicode::detect_paragraph_direction(&runs_to_plain_text(runs));
             let mut p = Paragraph::new()
                 .align(align)
                 .line_spacing(DocxLineSpacing::new().line(250).after(20));
+            if cell_dir == TextDirection::Rtl {
+                p.property = p.property.bidi(true);
+            }
             for r in runs {
                 p = add_inline_run_to_paragraph(
                     p,
@@ -832,9 +888,13 @@ fn build_docx_table(
         for c in 0..cols {
             let runs = row.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
             let align = to_docx_align(alignments.get(c).copied().unwrap_or(TableAlign::None));
+            let cell_dir = crate::document::unicode::detect_paragraph_direction(&runs_to_plain_text(runs));
             let mut p = Paragraph::new()
                 .align(align)
                 .line_spacing(DocxLineSpacing::new().line(250).after(20));
+            if cell_dir == TextDirection::Rtl {
+                p.property = p.property.bidi(true);
+            }
             for r in runs {
                 p = add_inline_run_to_paragraph(
                     p,

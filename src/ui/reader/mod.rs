@@ -328,7 +328,11 @@ impl VirtualReaderState {
         };
         let total = buf.len_chars();
         if total > 0 && sel.start == 0 && sel.end == total {
-            let plain = crate::ui::context_menu::markdown_to_plain_text(&buf.as_string());
+            let plain = if buf.len_bytes() <= 32_000 {
+                crate::ui::context_menu::markdown_to_plain_text(&buf.as_string())
+            } else {
+                String::new()
+            };
             self.reader_sel_all = true;
             self.reader_sel_anchor = None;
             self.reader_sel_focus = None;
@@ -353,8 +357,74 @@ impl VirtualReaderState {
             chunk_idx: usize::MAX,
             char_idx: raw_to_rendered_char_offset(&f_raw, f_col),
         });
-        let plain = crate::ui::context_menu::markdown_to_plain_text(&buf.selected_text());
+        let plain = if sel.end.saturating_sub(sel.start) <= 8_192 {
+            crate::ui::context_menu::markdown_to_plain_text(&buf.selected_text())
+        } else {
+            String::new()
+        };
         self.reader_selected_text = (!plain.is_empty()).then_some(plain);
+    }
+
+    /// Extracts plain text from already-parsed `IndexedBlock`s without re-parsing or materializing the full Rope.
+    pub fn blocks_to_plain_text(blocks: &[crate::document::viewport::IndexedBlock]) -> String {
+        fn append_block_plain(block: &DocBlock, out: &mut String) {
+            match block {
+                DocBlock::Heading { runs, .. } | DocBlock::Paragraph { runs, .. } => {
+                    let s = crate::export::ir::runs_to_plain_text(runs);
+                    if !s.is_empty() {
+                        if !out.is_empty() {
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(&s);
+                    }
+                }
+                DocBlock::CodeBlock { code, .. } => {
+                    let s = code.trim_end_matches('\n');
+                    if !s.is_empty() {
+                        if !out.is_empty() {
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(s);
+                    }
+                }
+                DocBlock::BlockQuote { blocks, .. } | DocBlock::FootnoteDefinition { blocks, .. } => {
+                    for b in blocks {
+                        append_block_plain(b, out);
+                    }
+                }
+                DocBlock::List { items, .. } => {
+                    for item in items {
+                        for b in &item.blocks {
+                            append_block_plain(b, out);
+                        }
+                    }
+                }
+                DocBlock::Table { header, rows, .. } => {
+                    if !out.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    let hdr: Vec<String> = header
+                        .iter()
+                        .map(|c| crate::export::ir::runs_to_plain_text(c))
+                        .collect();
+                    out.push_str(&hdr.join("\t"));
+                    for row in rows {
+                        out.push('\n');
+                        let cols: Vec<String> = row
+                            .iter()
+                            .map(|c| crate::export::ir::runs_to_plain_text(c))
+                            .collect();
+                        out.push_str(&cols.join("\t"));
+                    }
+                }
+                DocBlock::ThematicBreak { .. } | DocBlock::BlankLines { .. } => {}
+            }
+        }
+        let mut out = String::new();
+        for entry in blocks {
+            append_block_plain(&entry.block, &mut out);
+        }
+        out
     }
 
     /// Requests fluid eased scrolling toward vertical offset `y` inside the active reader pane.
@@ -915,13 +985,19 @@ fn split_wysiwyg_block_text(
 
     match kind {
         ActiveBlockKind::Heading(_) => {
-            let trimmed_start = without_meta.trim_start_matches(' ');
-            let lead_spaces = without_meta.len() - trimmed_start.len();
+            let mut quote_bytes = 0usize;
+            while let Some(after_q) = without_meta[quote_bytes..].strip_prefix("> ") {
+                let _ = after_q;
+                quote_bytes += 2;
+            }
+            let after_quotes = &without_meta[quote_bytes..];
+            let trimmed_start = after_quotes.trim_start_matches(' ');
+            let lead_spaces = after_quotes.len() - trimmed_start.len();
             let hash_count = trimmed_start.bytes().take_while(|&b| b == b'#').count();
             if lead_spaces <= 3 && (1..=6).contains(&hash_count) {
                 let after_hashes = &trimmed_start[hash_count..];
                 if after_hashes.starts_with(' ') || after_hashes.starts_with('\t') {
-                    let split_at = meta_len + lead_spaces + hash_count + 1;
+                    let split_at = meta_len + quote_bytes + lead_spaces + hash_count + 1;
                     return (
                         raw[..split_at].to_string(),
                         normalize_lf(&raw[split_at..]),
@@ -930,8 +1006,8 @@ fn split_wysiwyg_block_text(
                 }
             }
             (
-                raw[..meta_len].to_string(),
-                normalize_lf(without_meta),
+                raw[..meta_len + quote_bytes].to_string(),
+                normalize_lf(after_quotes),
                 String::new(),
             )
         }
@@ -997,6 +1073,9 @@ fn next_list_continuation_marker(prefix: &str) -> Option<String> {
     let (_, _, after_meta) = parse_line_block_meta(prefix);
     let ws: String = after_meta.chars().take_while(|&c| c == ' ').collect();
     let body = &after_meta[ws.len()..];
+    if body.starts_with("> ") {
+        return Some(after_meta.to_string());
+    }
     if (body.starts_with("- [") || body.starts_with("* [") || body.starts_with("+ ["))
         && body.ends_with("] ")
     {
@@ -1064,11 +1143,20 @@ fn replace_fenced_block_body(
         return None;
     }
     let le = buf.line_ending().to_string();
-    let open_line = buf.line_text(src_lines.start);
-    let close_line = if src_lines.len() >= 2 {
-        buf.line_text(src_lines.end - 1)
+    let raw_open = buf.line_text(src_lines.start);
+    let (open_line, close_line) = if src_lines.len() >= 2 {
+        (raw_open, buf.line_text(src_lines.end - 1))
     } else {
-        "```".to_string()
+        let trimmed = raw_open.trim();
+        let lead_len = raw_open.len() - raw_open.trim_start().len();
+        let lead_ws = &raw_open[..lead_len];
+        if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4 {
+            (format!("{lead_ws}$$"), format!("{lead_ws}$$"))
+        } else if trimmed.starts_with("\\[") && trimmed.ends_with("\\]") && trimmed.len() >= 4 {
+            (format!("{lead_ws}\\["), format!("{lead_ws}\\]"))
+        } else {
+            (raw_open, "```".to_string())
+        }
     };
     let body_norm = new_body.replace("\r\n", "\n").replace('\n', &le);
     let replacement = format!("{open_line}{le}{body_norm}{le}{close_line}");
@@ -1320,6 +1408,9 @@ fn map_inline_offsets(body: &str) -> Vec<(usize, usize)> {
     let mut b_idx = 0usize;
     let mut r_idx = 0usize;
     let mut v_idx = 0usize;
+    let mut in_italic_star = false;
+    let mut in_italic_under = false;
+    let mut in_inline_math = false;
 
     while b_idx < bytes.len() {
         map.push((r_idx, v_idx));
@@ -1348,10 +1439,69 @@ fn map_inline_offsets(body: &str) -> Vec<(usize, usize)> {
             r_idx += skip_chars;
             continue;
         }
-        if bytes[b_idx] == b'[' || bytes[b_idx] == b'`' || bytes[b_idx] == b'$' {
+        if bytes[b_idx] == b'['
+            && let Some(mid_rel) = rest[1..].find("](")
+            && rest[1 + mid_rel + 2..].contains(')')
+        {
             b_idx += 1;
             r_idx += 1;
             continue;
+        }
+        if bytes[b_idx] == b'`' {
+            b_idx += 1;
+            r_idx += 1;
+            continue;
+        }
+        if bytes[b_idx] == b'$' {
+            if in_inline_math {
+                in_inline_math = false;
+                b_idx += 1;
+                r_idx += 1;
+                continue;
+            }
+            let next_non_ws = rest.as_bytes().get(1).is_some_and(|b| !b.is_ascii_whitespace());
+            if next_non_ws
+                && let Some(close_rel) = rest[1..].find('$')
+                && close_rel > 0
+                && !rest.as_bytes()[close_rel].is_ascii_whitespace()
+            {
+                in_inline_math = true;
+                b_idx += 1;
+                r_idx += 1;
+                continue;
+            }
+        }
+        if bytes[b_idx] == b'*' {
+            if in_italic_star {
+                in_italic_star = false;
+                b_idx += 1;
+                r_idx += 1;
+                continue;
+            }
+            if rest.as_bytes().get(1).is_some_and(|b| !b.is_ascii_whitespace())
+                && rest[1..].contains('*')
+            {
+                in_italic_star = true;
+                b_idx += 1;
+                r_idx += 1;
+                continue;
+            }
+        }
+        if bytes[b_idx] == b'_' {
+            if in_italic_under {
+                in_italic_under = false;
+                b_idx += 1;
+                r_idx += 1;
+                continue;
+            }
+            if rest.as_bytes().get(1).is_some_and(|b| !b.is_ascii_whitespace())
+                && rest[1..].contains('_')
+            {
+                in_italic_under = true;
+                b_idx += 1;
+                r_idx += 1;
+                continue;
+            }
         }
         let ch = rest.chars().next().unwrap();
         b_idx += ch.len_utf8();
@@ -2131,16 +2281,24 @@ pub fn render_virtual_reader(
             && (!wysiwyg || read_only)
             && !ui.ctx().wants_keyboard_input()
             && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-            && let Some(ref txt) = state.reader_selected_text
-            && !txt.is_empty()
         {
-            let md = state
-                .selected_markdown_for_copy(buf)
-                .unwrap_or_else(|| txt.clone());
-            action = ReaderAction::CopyRich {
-                plain: txt.clone(),
-                markdown: md,
-            };
+            let plain_opt = state.reader_selected_text.clone().or_else(|| {
+                state
+                    .reader_sel_all
+                    .then(|| VirtualReaderState::blocks_to_plain_text(&index.blocks))
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(txt) = plain_opt
+                && !txt.is_empty()
+            {
+                let md = state
+                    .selected_markdown_for_copy(buf)
+                    .unwrap_or_else(|| txt.clone());
+                action = ReaderAction::CopyRich {
+                    plain: txt,
+                    markdown: md,
+                };
+            }
         }
     }
 
@@ -4793,22 +4951,47 @@ fn render_inline_wysiwyg_block(
                             } else {
                                 std::borrow::Cow::Borrowed(after)
                             };
-                            let full_text = format!(
-                                "{}{}{}{}{}",
-                                state.active_block_prefix,
-                                before_buf,
-                                sep,
-                                after_buf,
-                                state.active_block_suffix
-                            );
-                            let before_newlines = before.matches('\n').count();
+                            let keep_prefix_on_after = src_lines.len() == 1
+                                && before.is_empty()
+                                && !after.is_empty()
+                                && !state.active_block_prefix.is_empty()
+                                && !matches!(
+                                    state.active_block_kind,
+                                    Some(ActiveBlockKind::CodeBlock)
+                                );
+                            let (full_text, next_line, next_col_chars) = if keep_prefix_on_after {
+                                let blank_above = format!(
+                                    "{}{}{}{}",
+                                    sep,
+                                    state.active_block_prefix,
+                                    after_buf,
+                                    state.active_block_suffix
+                                );
+                                (
+                                    blank_above,
+                                    src_lines.start + sep_count,
+                                    state.active_block_prefix.chars().count(),
+                                )
+                            } else {
+                                let ft = format!(
+                                    "{}{}{}{}{}",
+                                    state.active_block_prefix,
+                                    before_buf,
+                                    sep,
+                                    after_buf,
+                                    state.active_block_suffix
+                                );
+                                let before_newlines = before.matches('\n').count();
+                                (ft, src_lines.start + before_newlines + next_line_delta, 0)
+                            };
                             let range = buf.line_range_chars(src_lines.start, src_lines.end - 1);
                             buf.replace_range(range, &full_text);
-                            let next_line = src_lines.start + before_newlines + next_line_delta;
-                            let next_cursor = buf.line_to_char(next_line);
+                            let next_cursor = buf.line_to_char(next_line) + next_col_chars;
                             buf.set_cursor(next_cursor.min(buf.len_chars()), false);
                             state.active_block_lines = Some(next_line..(next_line + 1));
-                            state.active_block_kind = Some(ActiveBlockKind::Paragraph);
+                            if !keep_prefix_on_after {
+                                state.active_block_kind = Some(ActiveBlockKind::Paragraph);
+                            }
                             sync_active_block_from_buf(buf, show_markup, state);
                             state.focus_inline_editor = true;
                             did_mutate_sync = true;
@@ -6370,6 +6553,7 @@ fn render_doc_block(
                                             code_galley,
                                             Arc::new(Vec::new()),
                                             None,
+                                            None,
                                             source_lines,
                                             label_selectable,
                                             read_only,
@@ -6474,7 +6658,35 @@ fn render_doc_block(
             source_lines,
         } => {
             render_indented_logical(ui, content_w, *indent_level, *direction, |ui, iw| {
+                let virtualize_list = list_depth == 0 && items.len() > 80;
+                let clip = ui.clip_rect();
+                let est_item_h = (state.reader_font_size.clamp(12.0, 28.0) * 1.65).max(24.0);
+                let mut pending_skip_h = 0.0_f32;
+                let flush_skip = |ui: &mut egui::Ui, skip: &mut f32| {
+                    if *skip > 0.0 {
+                        ui.add_space(*skip);
+                        *skip = 0.0;
+                    }
+                };
                 for (idx, item) in items.iter().enumerate() {
+                    if virtualize_list {
+                        let cursor_y = ui.cursor().top();
+                        let item_est_h = (item.blocks.len().max(1) as f32) * est_item_h;
+                        let item_contains_active = state.active_block_lines.as_ref().is_some_and(|act| {
+                            item.blocks.iter().any(|b| {
+                                let sl = b.source_lines();
+                                sl.start < act.end && act.start < sl.end
+                            })
+                        });
+                        if !item_contains_active
+                            && (cursor_y + item_est_h < clip.top() - 240.0
+                                || cursor_y > clip.bottom() + 240.0)
+                        {
+                            pending_skip_h += item_est_h;
+                            continue;
+                        }
+                        flush_skip(ui, &mut pending_skip_h);
+                    }
                     let item_dir = item
                         .blocks
                         .first()
@@ -6552,13 +6764,14 @@ fn render_doc_block(
                                     list_depth + 1,
                                     rendered_active,
                                 );
-                                if a != ReaderAction::None {
-                                    action = a;
+                                    if a != ReaderAction::None {
+                                        action = a;
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
                 }
+                flush_skip(ui, &mut pending_skip_h);
             });
         }
         DocBlock::Table {
@@ -7327,6 +7540,7 @@ fn present_galley_text_chunk(
     galley: Arc<egui::Galley>,
     link_spans: Arc<Vec<GalleyLinkSpan>>,
     logical_text: Option<&str>,
+    cached_bidi: Option<Arc<MultilineBidiMap>>,
     src_lines: &Range<usize>,
     selectable: bool,
     read_only: bool,
@@ -7362,17 +7576,23 @@ fn present_galley_text_chunk(
         let vis_chars = vis_text.chars().count();
         let logical_str = logical_text.unwrap_or(vis_text);
         let log_chars = logical_str.chars().count();
-        let bidi_opt = logical_text.map(MultilineBidiMap::new);
+        let bidi_opt = cached_bidi.or_else(|| logical_text.map(|s| Arc::new(MultilineBidiMap::new(s))));
         let pos_to_log = |pos: egui::Pos2| -> usize {
-            let vis_idx = galley
+            let raw_vis_idx = galley
                 .cursor_from_pos(pos - galley_pos)
                 .ccursor
                 .index
                 .min(vis_chars);
             if let Some(ref bm) = bidi_opt {
-                bm.logical_col_for_visual(logical_str, vis_idx).min(log_chars)
+                let mapped_vis = crate::document::unicode::display_vis_col_to_1to1_vis_col(
+                    logical_str,
+                    vis_text,
+                    raw_vis_idx,
+                );
+                bm.logical_col_for_visual(logical_str, mapped_vis)
+                    .min(log_chars)
             } else {
-                vis_idx.min(log_chars)
+                raw_vis_idx.min(log_chars)
             }
         };
 
@@ -7701,11 +7921,7 @@ fn render_inline_math_wrapped_runs(
         Math(String),
     }
 
-    let ordered_runs: Vec<&InlineRun> = if direction == TextDirection::Rtl {
-        runs.iter().rev().collect()
-    } else {
-        runs.iter().collect()
-    };
+    let ordered_runs: Vec<&InlineRun> = order_runs_for_direction(runs, direction);
 
     let mut lines: Vec<Vec<WrappedSeg>> = vec![Vec::new()];
     for run in ordered_runs {
@@ -7785,6 +8001,7 @@ fn render_inline_math_wrapped_runs(
                             galley,
                             Arc::new(link_spans),
                             logical_tok.as_deref(),
+                            None,
                             src_lines,
                             selectable,
                             read_only,
@@ -7906,6 +8123,7 @@ fn render_runs_with_images(
                 cached.galley,
                 cached.link_spans,
                 cached.logical_text.as_deref(),
+                cached.bidi_map,
                 src_lines,
                 selectable,
                 read_only,
@@ -8008,6 +8226,7 @@ fn render_runs_with_images(
                         galley,
                         Arc::new(link_spans),
                         logical_chunk.as_deref(),
+                        None,
                         src_lines,
                         selectable,
                         read_only,
@@ -8666,6 +8885,7 @@ fn render_table_cell(
                         galley,
                         Arc::new(link_spans),
                         logical_chunk.as_deref(),
+                        None,
                         src_lines,
                         label_selectable,
                         read_only,
@@ -8811,6 +9031,7 @@ fn render_table_cell(
             cached.galley,
             cached.link_spans,
             cached.logical_text.as_deref(),
+            cached.bidi_map,
             src_lines,
             label_selectable,
             read_only,
@@ -8824,6 +9045,50 @@ fn render_table_cell(
         }
     });
     cell_action
+}
+
+fn order_runs_for_direction(runs: &[InlineRun], direction: TextDirection) -> Vec<&InlineRun> {
+    if direction == TextDirection::Ltr || runs.len() <= 1 {
+        return runs.iter().collect();
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RunKind {
+        Rtl,
+        Ltr,
+        Neutral,
+    }
+    let classify = |r: &InlineRun| -> RunKind {
+        if r.text.chars().any(is_rtl_char) {
+            RunKind::Rtl
+        } else if r.text.chars().any(|c| c.is_alphanumeric() || (c as u32) >= 0x1F000) {
+            RunKind::Ltr
+        } else {
+            RunKind::Neutral
+        }
+    };
+    let kinds: Vec<RunKind> = runs.iter().map(classify).collect();
+    let mut groups: Vec<Vec<&InlineRun>> = Vec::new();
+    let mut i = 0usize;
+    while i < runs.len() {
+        if kinds[i] == RunKind::Ltr {
+            let mut ltr_group = vec![&runs[i]];
+            let mut j = i + 1;
+            while j < runs.len() {
+                if kinds[j] == RunKind::Ltr {
+                    ltr_group.extend(&runs[(i + 1)..=j]);
+                    i = j;
+                } else if kinds[j] == RunKind::Rtl {
+                    break;
+                }
+                j += 1;
+            }
+            groups.push(ltr_group);
+        } else {
+            groups.push(vec![&runs[i]]);
+        }
+        i += 1;
+    }
+    groups.into_iter().rev().flatten().collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8863,11 +9128,7 @@ fn build_runs_layout_job(
             push_str(&mut job, &mut running_chars, prefix, markup_fmt.clone());
         }
 
-    let ordered_runs: Vec<&InlineRun> = if direction == TextDirection::Rtl {
-        runs.iter().rev().collect()
-    } else {
-        runs.iter().collect()
-    };
+    let ordered_runs: Vec<&InlineRun> = order_runs_for_direction(runs, direction);
 
     for run in ordered_runs {
         let is_bold = run.bold || force_bold;
@@ -8951,7 +9212,7 @@ fn build_runs_layout_job(
                 search_needles,
                 whole_word,
             );
-        } else if run.text.chars().any(|c| is_rtl_char(c) || c == '\u{200D}') {
+        } else if run.text.chars().any(is_rtl_char) {
             let shaped = shape_bidi_for_display(&run.text, direction);
             push_str(&mut job, &mut running_chars, &shaped, fmt);
         } else {
@@ -9768,5 +10029,47 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(gif_loaded, Some([16, 16]));
+    }
+
+    #[test]
+    fn replace_fenced_block_body_handles_single_line_dollar_and_bracket_math() {
+        let mut buf = DocumentBuffer::from_str("$$2+2$$\n\nNext paragraph\n");
+        let range = replace_fenced_block_body(&mut buf, &(0..1), "2+2 = 4");
+        assert_eq!(range, Some(0..3));
+        assert_eq!(buf.as_string(), "$$\n2+2 = 4\n$$\n\nNext paragraph\n");
+
+        let mut buf2 = DocumentBuffer::from_str(r"\[3*4\]");
+        let range2 = replace_fenced_block_body(&mut buf2, &(0..1), "3*4 = 12");
+        assert_eq!(range2, Some(0..3));
+        assert_eq!(buf2.as_string(), "\\[\n3*4 = 12\n\\]");
+
+        assert_eq!(
+            next_list_continuation_marker("<!-- align:right --> > ").as_deref(),
+            Some(" > ")
+        );
+    }
+
+    #[test]
+    fn rtl_adjacent_ltr_runs_and_inline_offset_map_preserve_order_and_literals() {
+        let mut r_bold = InlineRun::plain("Hello");
+        r_bold.bold = true;
+        let mut r_italic = InlineRun::plain("world");
+        r_italic.italic = true;
+        let runs = vec![
+            InlineRun::plain("مرحبا "),
+            r_bold,
+            InlineRun::plain(" "),
+            r_italic,
+        ];
+        let ordered = order_runs_for_direction(&runs, TextDirection::Rtl);
+        let joined: String = ordered.into_iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(joined, "Hello worldمرحبا ");
+
+        let line = "Price $50 and *italic* [note]";
+        let offsets = map_inline_offsets(line);
+        // Literal '$' and '[' stay visible; only paired '*' around italic are stripped (2 chars)
+        let end_pair = offsets.last().copied().unwrap();
+        assert_eq!(end_pair.0, line.chars().count());
+        assert_eq!(end_pair.1, line.chars().count() - 2);
     }
 }

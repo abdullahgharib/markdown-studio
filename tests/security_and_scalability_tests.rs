@@ -5,7 +5,8 @@ use markdown_studio::document::ast::{
     extract_tables, is_math_code_info, parse_rope_to_ir, parse_rope_to_ir_cancellable, parse_to_ir,
 };
 use markdown_studio::document::editing::table_at_line;
-use markdown_studio::document::math::{layout_math, parse_latex_math};
+use markdown_studio::document::calc::{eval_math_expression, evaluate_table_grid};
+use markdown_studio::document::math::{layout_math, math_to_plain_text, parse_latex_math};
 use markdown_studio::document::mermaid::{compile_mermaid_scene, DiagramPalette};
 use markdown_studio::document::search::{
     find_all_matches_in_rope, find_all_matches_in_rope_cancellable, SearchOptions,
@@ -363,4 +364,35 @@ fn streaming_html_and_json_export_produce_valid_outputs() {
     let json = std::fs::read_to_string(&json_path).unwrap();
     assert!(json.contains("\"format\": \"markdown-studio-document\""));
     assert!(json.contains("Heading One"));
+}
+
+#[test]
+fn hostile_math_mermaid_and_formula_inputs_do_not_crash_on_small_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let chained = format!("x{}", "^1".repeat(50_000));
+            let ast = parse_latex_math(&chained);
+            let _ = layout_math(&ast, 16.0, true);
+            let _ = math_to_plain_text(&chained);
+
+            let huge_mat = format!("{}{}", "a&".repeat(1_000), r"a\\".repeat(1_000));
+            let mat_ast = parse_latex_math(&huge_mat);
+            let _ = layout_math(&mat_ast, 16.0, true);
+
+            assert!(eval_math_expression(&format!("{}2", "2^".repeat(50_000))).is_err());
+            assert!(eval_math_expression(&format!("{}1", r"\sqrt".repeat(50_000))).is_err());
+            assert!(eval_math_expression(&format!("{}1", "sin ".repeat(50_000))).is_err());
+            assert!(eval_math_expression(r"\sum_{i=-1e20}^{1e20} 1").is_err());
+            assert!(eval_math_expression("gcd(-1e30, 1)").is_ok());
+
+            let xl_deep = vec![vec![format!("={}2", "2^".repeat(50_000))]];
+            assert_eq!(evaluate_table_grid(&xl_deep)[0][0], "#DEPTH!");
+
+            let _ = compile_mermaid_scene("flowchart TD\nstyle A fill:#€", DiagramPalette::export_light());
+            let _ = compile_mermaid_scene("flowchart TD\nsubgraph ] [", DiagramPalette::export_light());
+            let _ = compile_mermaid_scene("pie\n\"A\" : inf", DiagramPalette::export_light());
+        })
+        .unwrap();
+    handle.join().unwrap();
 }

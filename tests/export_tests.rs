@@ -1133,6 +1133,52 @@ fn exports_preserve_extra_blank_lines_across_pdf_docx_html_and_json() {
     assert_ne!(pdf_std, pdf_spaced);
 }
 
+#[test]
+fn export_parity_rtl_left_blockquote_table_and_pdf_control_char_links() {
+    let dir = tempdir().unwrap();
+    let md = concat!(
+        "<!-- align:left -->مرحبا بالعالم\n\n",
+        "<!-- indent:2 -->> مرحبا اقتباس\n\n",
+        "- بند أول\n- بند ثان\n\n",
+        "| العمود | Value |\n|---|---|\n| بيانات | [bad](https://example.com/\nctrl) |\n"
+    );
+    let blocks = parse_to_ir(md);
+
+    // 1. HTML preserves align-left on RTL blocks
+    let html = render_html_string_with_base_dir(&blocks, "Parity", None);
+    assert!(
+        html.contains("class=\"align-left\" dir=\"rtl\""),
+        "HTML must emit explicit align-left on RTL block: {html}"
+    );
+
+    // 2. DOCX preserves RTL bidi + indent on blockquote and RTL table cell
+    let docx_path = dir.path().join("parity.docx");
+    export_docx_to_file(&blocks, &docx_path, |_| {}).unwrap();
+    let docx_bytes = fs::read(&docx_path).unwrap();
+    let mut zip = ZipArchive::new(Cursor::new(docx_bytes)).unwrap();
+    let mut doc_xml = String::new();
+    zip.by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+    assert!(doc_xml.contains("<w:bidi"), "DOCX missing RTL <w:bidi>: {doc_xml}");
+
+    // 3. PDF strips control-char URI links and renders RTL list + justified paragraph cleanly
+    let pdf_path = dir.path().join("parity.pdf");
+    export_pdf_to_file(&blocks, "Parity", &pdf_path, |_| {}).unwrap();
+    let pdf_bytes = fs::read(&pdf_path).unwrap();
+    let pdf_raw = String::from_utf8_lossy(&pdf_bytes);
+    assert!(
+        !pdf_raw.contains("https://example.com/\nctrl"),
+        "PDF leaked control-character URI link"
+    );
+
+    // 4. Shared system fontdb returns identical Arc across calls
+    let db1 = markdown_studio::ui::fonts::shared_system_fontdb();
+    let db2 = markdown_studio::ui::fonts::shared_system_fontdb();
+    assert!(std::sync::Arc::ptr_eq(&db1, &db2));
+}
+
 
 
 

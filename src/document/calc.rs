@@ -333,7 +333,7 @@ fn tokenize_math_expr(input: &str) -> Result<Vec<MathTok>, String> {
 }
 
 fn factorial_f64(n: f64) -> Result<f64, String> {
-    if n < 0.0 || (n - n.round()).abs() > 1e-9 {
+    if !n.is_finite() || n < 0.0 || (n - n.round()).abs() > 1e-9 {
         return Err("Factorial requires a non-negative integer".to_string());
     }
     let k = n.round() as u64;
@@ -351,7 +351,11 @@ const MAX_CALC_DEPTH: usize = 128;
 const MAX_ITER_TOTAL_OPS: usize = 100_000;
 
 fn binom_f64(n_val: f64, k_val: f64) -> Result<f64, String> {
-    if (n_val - n_val.round()).abs() > 1e-9 || (k_val - k_val.round()).abs() > 1e-9 {
+    if !n_val.is_finite()
+        || !k_val.is_finite()
+        || (n_val - n_val.round()).abs() > 1e-9
+        || (k_val - k_val.round()).abs() > 1e-9
+    {
         return Err("Binomial coefficient requires integers".to_string());
     }
     let n = n_val.round() as i64;
@@ -371,9 +375,7 @@ fn binom_f64(n_val: f64, k_val: f64) -> Result<f64, String> {
     Ok(res)
 }
 
-fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
-    a = a.abs();
-    b = b.abs();
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -521,9 +523,12 @@ fn apply_math_func(name: &str, args: &[f64]) -> Result<f64, String> {
             if args.is_empty() {
                 return Err("gcd() needs at least 1 argument".to_string());
             }
-            let mut g = args[0].round() as i64;
+            if args.iter().any(|v| !v.is_finite()) {
+                return Err("gcd() requires finite arguments".to_string());
+            }
+            let mut g = (args[0].round() as i64).unsigned_abs();
             for &v in &args[1..] {
-                g = gcd_i64(g, v.round() as i64);
+                g = gcd_u64(g, (v.round() as i64).unsigned_abs());
             }
             Ok(g as f64)
         }
@@ -531,11 +536,14 @@ fn apply_math_func(name: &str, args: &[f64]) -> Result<f64, String> {
             if args.is_empty() {
                 return Err("lcm() needs at least 1 argument".to_string());
             }
-            let mut l = (args[0].round() as i64).abs();
+            if args.iter().any(|v| !v.is_finite()) {
+                return Err("lcm() requires finite arguments".to_string());
+            }
+            let mut l = (args[0].round() as i64).unsigned_abs();
             for &v in &args[1..] {
-                let b = (v.round() as i64).abs();
-                let g = gcd_i64(l, b);
-                l = if g == 0 { 0 } else { (l / g).saturating_mul(b) };
+                let b = (v.round() as i64).unsigned_abs();
+                let g = gcd_u64(l, b);
+                l = l.checked_div(g).map_or(0, |q| q.saturating_mul(b));
             }
             Ok(l as f64)
         }
@@ -673,9 +681,14 @@ impl<'a> MathParser<'a> {
     fn parse_power(&mut self) -> Result<f64, String> {
         let base = self.parse_postfix()?;
         if matches!(self.peek(), Some(MathTok::Caret)) {
+            if self.depth >= MAX_CALC_DEPTH {
+                return Err("Expression nesting depth exceeds limit".to_string());
+            }
             self.next();
-            let exp = self.parse_unary()?;
-            Ok(base.powf(exp))
+            self.depth += 1;
+            let exp = self.parse_unary();
+            self.depth -= 1;
+            Ok(base.powf(exp?))
         } else {
             Ok(base)
         }
@@ -691,16 +704,23 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_group_or_atom(&mut self) -> Result<f64, String> {
-        if matches!(self.peek(), Some(MathTok::LBrace)) {
+        if self.depth >= MAX_CALC_DEPTH {
+            return Err("Expression nesting depth exceeds limit".to_string());
+        }
+        self.depth += 1;
+        let res = if matches!(self.peek(), Some(MathTok::LBrace)) {
             self.next();
             let v = self.parse_add_sub()?;
             if !matches!(self.next(), Some(MathTok::RBrace)) {
-                return Err("Missing closing '}'".to_string());
+                Err("Missing closing '}'".to_string())
+            } else {
+                Ok(v)
             }
-            Ok(v)
         } else {
             self.parse_primary()
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn find_brace_span(&self, start_pos: usize) -> Result<(usize, usize), String> {
@@ -781,9 +801,18 @@ impl<'a> MathParser<'a> {
             }
         }
 
-        let lo = start_val.ok_or_else(|| "Missing lower bound on \\sum/\\prod".to_string())?.round() as i64;
-        let hi = end_val.ok_or_else(|| "Missing upper bound on \\sum/\\prod".to_string())?.round() as i64;
-        if hi >= lo && (hi - lo) > 10_000 {
+        let lo_f = start_val.ok_or_else(|| "Missing lower bound on \\sum/\\prod".to_string())?;
+        let hi_f = end_val.ok_or_else(|| "Missing upper bound on \\sum/\\prod".to_string())?;
+        if !lo_f.is_finite()
+            || !hi_f.is_finite()
+            || lo_f.abs() > 1e12
+            || hi_f.abs() > 1e12
+        {
+            return Err("Summation/product bounds out of range".to_string());
+        }
+        let lo = lo_f.round() as i64;
+        let hi = hi_f.round() as i64;
+        if hi >= lo && hi.checked_sub(lo).is_none_or(|d| d > 10_000) {
             return Err("Summation/product range exceeds 10,000 steps".to_string());
         }
 
@@ -998,8 +1027,13 @@ impl<'a> MathParser<'a> {
                         )
                     )
                 {
-                    let arg = self.parse_power()?;
-                    apply_math_func(&name, &[arg])
+                    if self.depth >= MAX_CALC_DEPTH {
+                        return Err("Expression nesting depth exceeds limit".to_string());
+                    }
+                    self.depth += 1;
+                    let arg = self.parse_power();
+                    self.depth -= 1;
+                    apply_math_func(&name, &[arg?])
                 } else if let Some(&v) = self.vars.get(&name) {
                     Ok(v)
                 } else {
@@ -1273,13 +1307,15 @@ pub fn extract_table_cell_formula(raw: &str) -> (Option<String>, String) {
         return (Some(unescape_markdown_formula(trimmed)), String::new());
     }
     if let Some(cmt_start) = trimmed.rfind("<!--")
-        && let Some(cmt_rel_end) = trimmed[cmt_start + 4..].find("-->") {
-            let inner = trimmed[cmt_start + 4..cmt_start + 4 + cmt_rel_end].trim();
-            if inner.starts_with('=') && cmt_start + 4 + cmt_rel_end + 3 == trimmed.len() {
-                let val = trimmed[..cmt_start].trim_end().to_string();
-                return (Some(inner.to_string()), val);
-            }
+        && trimmed.ends_with("-->")
+        && cmt_start + 4 <= trimmed.len() - 3
+    {
+        let inner = trimmed[cmt_start + 4..trimmed.len() - 3].trim();
+        if inner.starts_with('=') {
+            let val = trimmed[..cmt_start].trim_end().to_string();
+            return (Some(inner.to_string()), val);
         }
+    }
     (None, raw.to_string())
 }
 
@@ -1523,6 +1559,7 @@ impl<'a> TableEvalCtx<'a> {
                         depth: 0,
                     };
                     match parser.parse_compare() {
+                        Ok(CellVal::Num(n)) if !n.is_finite() => Err("#NUM!".to_string()),
                         Ok(val) if parser.pos == toks.len() => Ok(val),
                         Ok(_) => Err("#ERR!".to_string()),
                         Err(e) => Err(e),
@@ -1537,7 +1574,9 @@ impl<'a> TableEvalCtx<'a> {
         };
 
         self.visiting.remove(&(r, c));
-        self.memo.insert((r, c), res.clone());
+        if !matches!(res, Err(ref e) if e == "#DEPTH!") {
+            self.memo.insert((r, c), res.clone());
+        }
         res
     }
 
@@ -1681,6 +1720,9 @@ impl<'a, 'b> XlParser<'a, 'b> {
             _ => {
                 let a = lhs.as_f64()?;
                 let b = rhs.as_f64()?;
+                if !a.is_finite() || !b.is_finite() {
+                    return Err("#NUM!".to_string());
+                }
                 match op {
                     "eq" => (a - b).abs() < 1e-11,
                     "neq" => (a - b).abs() >= 1e-11,
@@ -1727,6 +1769,9 @@ impl<'a, 'b> XlParser<'a, 'b> {
                 Some(XlTok::Div) => {
                     self.next();
                     let r = self.parse_unary()?.as_f64()?;
+                    if !r.is_finite() {
+                        return Err("#NUM!".to_string());
+                    }
                     if r.abs() < 1e-15 {
                         return Err("#DIV/0!".to_string());
                     }
@@ -1764,9 +1809,14 @@ impl<'a, 'b> XlParser<'a, 'b> {
     fn parse_power(&mut self) -> Result<CellVal, String> {
         let base = self.parse_primary()?;
         if matches!(self.peek(), Some(XlTok::Caret)) {
+            if self.depth >= MAX_CALC_DEPTH {
+                return Err("#DEPTH!".to_string());
+            }
             self.next();
-            let exp = self.parse_unary()?.as_f64()?;
-            Ok(CellVal::Num(base.as_f64()?.powf(exp)))
+            self.depth += 1;
+            let exp = self.parse_unary();
+            self.depth -= 1;
+            Ok(CellVal::Num(base.as_f64()?.powf(exp?.as_f64()?)))
         } else {
             Ok(base)
         }
@@ -2244,5 +2294,46 @@ mod tests {
 
         let deep_parens = format!("{}1{}", "(".repeat(400), ")".repeat(400));
         assert!(eval_math_expression(&deep_parens).is_err());
+
+        // Depth guards on power, unbraced commands, and unparenthesized functions
+        let deep_pow = format!("{}2", "2^".repeat(500));
+        assert!(eval_math_expression(&deep_pow).is_err());
+        let deep_sqrt = format!("{}1", r"\sqrt".repeat(500));
+        assert!(eval_math_expression(&deep_sqrt).is_err());
+        let deep_sin = format!("{}1", "sin ".repeat(500));
+        assert!(eval_math_expression(&deep_sin).is_err());
+
+        // Saturated bounds in sum, gcd/lcm, factorial/binom NaN/Inf
+        assert!(eval_math_expression(r"\sum_{i=-1e20}^{1e20} 1").is_err());
+        assert!(eval_math_expression("gcd(-1e30, 1)").is_ok());
+        assert!(eval_math_expression("lcm(-1e30, 1)").is_ok());
+        assert!(eval_math_expression("((-1)^0.5)!").is_err());
+        assert!(eval_math_expression(r"\binom{\infty}{\infty}").is_err());
+
+        // Excel power depth guard, NaN/Inf suppression, --> formula persistence, and #DEPTH! isolation
+        let xl_deep_pow = vec![vec![format!("={}2", "2^".repeat(500))]];
+        assert_eq!(evaluate_table_grid(&xl_deep_pow)[0][0], "#DEPTH!");
+
+        let nan_grid = vec![vec!["=(-1)^0.5".into(), "=A1<>A1".into(), "=1/A1".into()]];
+        let nan_eval = evaluate_table_grid(&nan_grid);
+        assert_eq!(nan_eval[0][0], "#NUM!");
+        assert_eq!(nan_eval[0][1], "#NUM!");
+        assert_eq!(nan_eval[0][2], "#NUM!");
+
+        let mut cmt_table = TableData {
+            alignments: vec![TableAlign::Left],
+            header: vec!["Val".into()],
+            rows: vec![vec![r#"=IF(1>0, "a-->b", "c")"#.into()]],
+            source_lines: 0..3,
+        };
+        assert_eq!(recalculate_table(&mut cmt_table), 1);
+        assert_eq!(recalculate_table(&mut cmt_table), 1);
+        assert!(cmt_table.rows[0][0].starts_with("a-->b"));
+
+        let mut chain: Vec<Vec<String>> = (0..130).map(|i| vec![format!("=A{}", i + 2)]).collect();
+        chain.push(vec!["1".into()]);
+        let chain_eval = evaluate_table_grid(&chain);
+        assert_eq!(chain_eval[0][0], "#DEPTH!");
+        assert_eq!(chain_eval[127][0], "1");
     }
 }

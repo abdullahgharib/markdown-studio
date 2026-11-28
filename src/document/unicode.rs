@@ -147,12 +147,30 @@ pub fn detect_paragraph_direction(text: &str) -> TextDirection {
     while let Some(c) = chars.next() {
         // Skip inline HTML tags such as <u> / </u> / <!-- ... --> so tag names do not bias LTR.
         if c == '<' {
-            for next_c in chars.by_ref() {
-                if next_c == '>' {
-                    break;
+            let mut look = chars.clone();
+            let valid_tag_start = match look.next() {
+                Some('!') => look.next() == Some('-') && look.next() == Some('-'),
+                Some('/') => look.next().is_some_and(|n| n.is_ascii_alphabetic()),
+                Some(n) => n.is_ascii_alphabetic(),
+                None => false,
+            };
+            if valid_tag_start {
+                let mut found_close = false;
+                let mut scan = chars.clone();
+                for next_c in scan.by_ref() {
+                    if next_c == '>' {
+                        found_close = true;
+                        break;
+                    }
+                    if next_c == '\n' {
+                        break;
+                    }
+                }
+                if found_close {
+                    chars = scan;
+                    continue;
                 }
             }
-            continue;
         }
         // Skip task checkbox markers like `[x]` or `[ ]` before first strong character.
         if c == '[' {
@@ -710,7 +728,12 @@ fn has_arabic_or_bidi_controls(text: &str) -> bool {
     !text.is_ascii()
         && text
             .chars()
-            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c) || matches!(c, '\u{200D}'..='\u{200F}'))
+            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c) || matches!(c, '\u{200E}' | '\u{200F}'))
+}
+
+#[inline]
+fn is_arabic_block_char(c: char) -> bool {
+    ('\u{0600}'..='\u{06FF}').contains(&c)
 }
 
 #[inline]
@@ -756,9 +779,17 @@ fn shape_arabic_with_ligatures(text: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if matches!(c, '\u{200D}' | '\u{200E}' | '\u{200F}') {
+        if matches!(c, '\u{200E}' | '\u{200F}') {
             i += 1;
             continue;
+        }
+        if c == '\u{200D}' {
+            let near_arabic = (i > 0 && is_arabic_block_char(chars[i - 1]))
+                || (i + 1 < chars.len() && is_arabic_block_char(chars[i + 1]));
+            if near_arabic {
+                i += 1;
+                continue;
+            }
         }
         // Lam + Alef ligature substitution (including transparent haraka between Lam and Alef)
         if c == '\u{0644}'
@@ -906,7 +937,7 @@ pub fn shape_bidi_for_display(text: &str, base_dir: TextDirection) -> String {
         cluster_dirs.push(classify_display_char(first_ch));
     }
 
-    let resolved = resolve_neutral_directions(&cluster_dirs, base_dir, base_dir);
+    let resolved = resolve_neutral_directions(&cluster_dirs, base_dir, TextDirection::Ltr);
 
     // Group contiguous clusters of the same resolved TextDirection into visual runs
     let mut runs: Vec<(TextDirection, Vec<&str>)> = Vec::new();
@@ -1342,6 +1373,32 @@ pub fn build_visual_bidi_line_map(line: &str) -> VisualBidiLineMap {
     }
 }
 
+/// Maps a visual char index in ligature-shaped display text (`shape_bidi_for_display`)
+/// to the corresponding visual char index in 1-to-1 `MultilineBidiMap` text.
+pub fn display_vis_col_to_1to1_vis_col(
+    logical_str: &str,
+    display_vis_str: &str,
+    display_vis_col: usize,
+) -> usize {
+    let log_chars = logical_str.chars().count();
+    let disp_chars = display_vis_str.chars().count();
+    if disp_chars >= log_chars {
+        return display_vis_col.min(log_chars);
+    }
+    let total_collapsed = log_chars - disp_chars;
+    let clamped = display_vis_col.min(disp_chars);
+    let mut added = 0usize;
+    for (idx, ch) in display_vis_str.chars().enumerate() {
+        if idx >= clamped || added >= total_collapsed {
+            break;
+        }
+        if ('\u{FEF5}'..='\u{FEFC}').contains(&ch) {
+            added += 1;
+        }
+    }
+    (clamped + added).min(log_chars)
+}
+
 #[derive(Debug, Clone)]
 struct MultilineBidiLineEntry {
     log_start: usize,
@@ -1614,5 +1671,35 @@ mod tests {
             parse_line_block_meta(user_comment),
             (BlockAlignment::Start, 0, user_comment)
         );
+    }
+
+    #[test]
+    fn zwj_emojis_unclosed_lt_neutral_numbers_and_ligature_selection_mapping() {
+        // 1. ZWJ emoji sequences preserved intact in both pure-emoji and mixed Arabic+emoji text
+        let zwj = "👨‍👩‍👧‍👦 hello";
+        assert_eq!(shape_bidi_for_display(zwj, TextDirection::Ltr), zwj);
+        let mixed = "مرحبا 👨‍👩‍👧‍👦";
+        let mixed_vis = shape_bidi_for_display(mixed, TextDirection::Rtl);
+        assert!(mixed_vis.contains("👨‍👩‍👧‍👦"), "ZWJ stripped from mixed RTL: {mixed_vis:?}");
+
+        // 2. Unclosed '<' comparison must not swallow RTL text
+        assert_eq!(detect_paragraph_direction("1 < 2 مرحبا"), TextDirection::Rtl);
+        assert_eq!(detect_paragraph_direction("< مرحبا"), TextDirection::Rtl);
+
+        // 3. Neutral-number direction policy unified between display and MultilineBidiMap
+        let num_rtl = "مرحبا 123 - 456";
+        let disp = shape_bidi_for_display(num_rtl, TextDirection::Rtl);
+        let map = MultilineBidiMap::new(num_rtl);
+        assert!(disp.contains("123 - 456"), "display flipped numbers: {disp:?}");
+        assert!(map.visual_text.contains("123 - 456"), "map flipped numbers: {:?}", map.visual_text);
+
+        // 4. Lam-Alef ligature visual->1to1 mapping preserves selection at end/start of "سلام عليكم"
+        let salaam = "سلام عليكم";
+        let salaam_disp = shape_bidi_for_display(salaam, TextDirection::Rtl);
+        let salaam_map = MultilineBidiMap::new(salaam);
+        assert_eq!(salaam_disp.chars().count(), 9);
+        assert_eq!(display_vis_col_to_1to1_vis_col(salaam, &salaam_disp, 9), 10);
+        assert_eq!(salaam_map.logical_col_for_visual(salaam, 10), 0);
+        assert_eq!(salaam_map.logical_col_for_visual(salaam, 9), 1);
     }
 }

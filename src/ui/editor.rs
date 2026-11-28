@@ -1265,8 +1265,10 @@ fn handle_editor_input(
                     Key::ArrowLeft => {
                         let line_is_rtl = {
                             let line_idx = buf.char_to_line(buf.cursor_char);
-                            detect_paragraph_direction(&buf.line_text(line_idx))
-                                == TextDirection::Rtl
+                            let line_slice = buf.rope().line(line_idx);
+                            let sample_len = line_slice.len_chars().min(512);
+                            let sample = line_slice.slice(..sample_len).to_string();
+                            detect_paragraph_direction(&sample) == TextDirection::Rtl
                         };
                         if cmd {
                             let target = if line_is_rtl {
@@ -1295,8 +1297,10 @@ fn handle_editor_input(
                     Key::ArrowRight => {
                         let line_is_rtl = {
                             let line_idx = buf.char_to_line(buf.cursor_char);
-                            detect_paragraph_direction(&buf.line_text(line_idx))
-                                == TextDirection::Rtl
+                            let line_slice = buf.rope().line(line_idx);
+                            let sample_len = line_slice.len_chars().min(512);
+                            let sample = line_slice.slice(..sample_len).to_string();
+                            detect_paragraph_direction(&sample) == TextDirection::Rtl
                         };
                         if cmd {
                             let target = if line_is_rtl {
@@ -1326,8 +1330,7 @@ fn handle_editor_input(
                         let (line, col) = buf.char_to_line_col(buf.cursor_char);
                         let target_col = *state.desired_col.get_or_insert(col);
                         if line > 0 {
-                            let line_str = buf.line_text(line - 1);
-                            let snapped = snap_to_grapheme_start(&line_str, target_col);
+                            let snapped = snap_rope_line_col_to_grapheme_start(buf, line - 1, target_col);
                             let next = buf.line_col_to_char(line - 1, snapped);
                             buf.set_cursor(next, shift);
                         } else {
@@ -1339,8 +1342,7 @@ fn handle_editor_input(
                         let (line, col) = buf.char_to_line_col(buf.cursor_char);
                         let target_col = *state.desired_col.get_or_insert(col);
                         if line + 1 < buf.len_lines() {
-                            let line_str = buf.line_text(line + 1);
-                            let snapped = snap_to_grapheme_start(&line_str, target_col);
+                            let snapped = snap_rope_line_col_to_grapheme_start(buf, line + 1, target_col);
                             let next = buf.line_col_to_char(line + 1, snapped);
                             buf.set_cursor(next, shift);
                         } else {
@@ -1370,8 +1372,7 @@ fn handle_editor_input(
                         let (line, col) = buf.char_to_line_col(buf.cursor_char);
                         let target_col = *state.desired_col.get_or_insert(col);
                         let next_line = line.saturating_sub(25);
-                        let line_str = buf.line_text(next_line);
-                        let snapped = snap_to_grapheme_start(&line_str, target_col);
+                        let snapped = snap_rope_line_col_to_grapheme_start(buf, next_line, target_col);
                         buf.set_cursor(buf.line_col_to_char(next_line, snapped), shift);
                         state.scroll_to_cursor = true;
                     }
@@ -1379,8 +1380,7 @@ fn handle_editor_input(
                         let (line, col) = buf.char_to_line_col(buf.cursor_char);
                         let target_col = *state.desired_col.get_or_insert(col);
                         let next_line = (line + 25).min(buf.len_lines().saturating_sub(1));
-                        let line_str = buf.line_text(next_line);
-                        let snapped = snap_to_grapheme_start(&line_str, target_col);
+                        let snapped = snap_rope_line_col_to_grapheme_start(buf, next_line, target_col);
                         buf.set_cursor(buf.line_col_to_char(next_line, snapped), shift);
                         state.scroll_to_cursor = true;
                     }
@@ -1390,6 +1390,24 @@ fn handle_editor_input(
             _ => {}
         }
     }
+}
+
+fn snap_rope_line_col_to_grapheme_start(
+    buf: &DocumentBuffer,
+    line_idx: usize,
+    target_col: usize,
+) -> usize {
+    let line_len = buf.line_len_without_newline(line_idx);
+    let clamped = target_col.min(line_len);
+    if line_len <= MAX_EDITOR_LAYOUT_CHARS {
+        let line_str = buf.line_text(line_idx);
+        return snap_to_grapheme_start(&line_str, clamped);
+    }
+    let line_slice = buf.rope().line(line_idx);
+    let win_start = clamped.saturating_sub(64);
+    let win_end = (clamped + 64).min(line_len);
+    let window = line_slice.slice(win_start..win_end).to_string();
+    win_start + snap_to_grapheme_start(&window, clamped - win_start)
 }
 
 /// Maps syntax highlighting from the logical Markdown line onto its visual BiDi/Arabic-shaped string.

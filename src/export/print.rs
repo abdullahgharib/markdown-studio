@@ -700,7 +700,10 @@ Write-Output ("Printed " + $selectedPages.Count + " page(s) to " + $pd.PrinterSe
         }
         cmd.args(["-n", &opts.copies.clamp(1, 99).to_string()]);
         if !opts.all_pages && !opts.page_range.trim().is_empty() {
-            cmd.args(["-P", opts.page_range.trim()]);
+            let clean_range: String = opts.page_range.chars().filter(|c| !c.is_whitespace()).collect();
+            if !clean_range.is_empty() {
+                cmd.args(["-P", &clean_range]);
+            }
         }
         if opts.orientation == PageOrientation::Landscape {
             cmd.args(["-o", "landscape"]);
@@ -724,8 +727,16 @@ Write-Output ("Printed " + $selectedPages.Count + " page(s) to " + $pd.PrinterSe
         if status.success() {
             Ok(format!("Sent print job to CUPS (`lp`) for {}", pdf_path.display()))
         } else {
-            let _ = Command::new("open").args(["-a", "Preview"]).arg(pdf_path).status();
-            Ok(format!("Opened {} in Preview for printing", pdf_path.display()))
+            let preview_status = Command::new("open")
+                .args(["-a", "Preview"])
+                .arg(pdf_path)
+                .status()
+                .map_err(|e| format!("Failed to invoke Preview: {e}"))?;
+            if preview_status.success() {
+                Ok(format!("Opened {} in Preview for printing", pdf_path.display()))
+            } else {
+                Err("Failed to print via `lp` or open in Preview".to_string())
+            }
         }
     }
 
@@ -743,7 +754,10 @@ Write-Output ("Printed " + $selectedPages.Count + " page(s) to " + $pd.PrinterSe
         }
         cmd.args(["-n", &opts.copies.clamp(1, 99).to_string()]);
         if !opts.all_pages && !opts.page_range.trim().is_empty() {
-            cmd.args(["-P", opts.page_range.trim()]);
+            let clean_range: String = opts.page_range.chars().filter(|c| !c.is_whitespace()).collect();
+            if !clean_range.is_empty() {
+                cmd.args(["-P", &clean_range]);
+            }
         }
         if opts.orientation == PageOrientation::Landscape {
             cmd.args(["-o", "landscape"]);

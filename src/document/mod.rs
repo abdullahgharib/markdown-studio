@@ -2248,9 +2248,9 @@ impl DocumentBuffer {
         let mut len = slice.len_chars();
         if len > 0 && slice.char(len - 1) == '\n' {
             len -= 1;
-            if len > 0 && slice.char(len - 1) == '\r' {
-                len -= 1;
-            }
+        }
+        if len > 0 && slice.char(len - 1) == '\r' {
+            len -= 1;
         }
         len
     }

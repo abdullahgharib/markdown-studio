@@ -452,3 +452,53 @@ fn link_classification_and_markdown_link_extraction_cases() {
         Some("www.c.test")
     );
 }
+
+#[test]
+fn table_code_pipes_footnotes_crlf_lone_cr_and_list_footnote_continuations() {
+    use markdown_studio::document::ast::build_table_markdown;
+
+    // 1. Pipes inside inline code spans and footnote refs inside table cells round-trip cleanly
+    let built = build_table_markdown(
+        &[TableAlign::Left, TableAlign::Left],
+        &["Code".to_string(), "Note".to_string()],
+        &[vec!["`a | b`".to_string(), "See [^1]".to_string()]],
+    );
+    let reparsed = markdown_studio::document::ast::extract_tables(&built);
+    assert_eq!(reparsed[0].rows[0][0], "`a | b`", "code pipe corrupted on roundtrip: {built}");
+    assert!(built.contains("[^1]"), "footnote ref escaped: {built}");
+
+    // 2. CRLF preserved on table insert/edit
+    let mut crlf_buf = DocumentBuffer::from_str("Intro\r\n\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n");
+    let mut tbl = table_at_line(&crlf_buf, 2).expect("table found");
+    tbl.set_cell(Some(0), 1, "99".to_string());
+    apply_table_edit(&mut crlf_buf, &tbl);
+    let updated = crlf_buf.as_string();
+    assert!(!updated.replace("\r\n", "").contains('\n'), "mixed LF introduced into CRLF buffer: {updated:?}");
+
+    // 3. Lone CR line_len_without_newline matches line_text
+    let lone_cr = DocumentBuffer::from_str("foo\rbar");
+    assert_eq!(lone_cr.line_text(0), "foo");
+    assert_eq!(lone_cr.line_len_without_newline(0), 3);
+
+    // 4. Multi-paragraph list items and footnote definitions stay attached
+    let multi_list = "- Item 1\n\n    Continuation para\n";
+    let ir_list = parse_to_ir(multi_list);
+    match &ir_list[0] {
+        DocBlock::List { items, .. } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].blocks.len(), 2, "continuation para detached: {items:?}");
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+
+    let multi_fn = "Ref[^a]\n\n[^a]: First para\n\n    Second para\n";
+    let ir_fn = parse_to_ir(multi_fn);
+    let fn_blocks = ir_fn
+        .iter()
+        .find_map(|b| match b {
+            DocBlock::FootnoteDefinition { blocks, .. } => Some(blocks),
+            _ => None,
+        })
+        .expect("footnote definition found");
+    assert_eq!(fn_blocks.len(), 2, "footnote continuation para detached: {fn_blocks:?}");
+}

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -142,6 +144,7 @@ pub struct FileExplorerState {
     filtered_cache: Option<ExplorerFilteredCache>,
     scan_rx: Option<Receiver<ExplorerScanResult>>,
     scan_in_flight: Option<(PathBuf, bool, u64)>,
+    scan_cancel: Option<Arc<AtomicBool>>,
     scan_gen: u64,
 }
 
@@ -158,6 +161,9 @@ impl FileExplorerState {
     pub fn refresh(&mut self) {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.tree_rev = self.tree_rev.wrapping_add(1);
+        if let Some(cancel) = self.scan_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.dir_cache.clear();
         self.flat_tree_cache = None;
         self.search_cache = None;
@@ -351,6 +357,12 @@ impl FileExplorerState {
         repaint_ctx: Option<egui::Context>,
     ) {
         let generation = self.scan_gen;
+        if let Some(prev) = self.scan_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        self.scan_cancel = Some(cancel);
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
         self.scan_in_flight = Some((root.clone(), show_hidden, generation));
@@ -363,7 +375,11 @@ impl FileExplorerState {
                     partial_entries,
                     remaining_stack,
                     visited_canon,
+                    Some(&worker_cancel),
                 );
+                if worker_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let _ = tx.send((root, show_hidden, generation, entries, truncated));
                 if let Some(c) = repaint_ctx {
                     c.request_repaint();
@@ -581,10 +597,14 @@ fn finish_scan_tree(
     mut results: Vec<ExplorerEntry>,
     mut stack: Vec<(PathBuf, usize)>,
     mut visited_canon: HashSet<PathBuf>,
+    cancel: Option<&AtomicBool>,
 ) -> (Vec<ExplorerEntry>, bool) {
     let mut truncated = results.len() >= MAX_SCAN_ENTRIES;
 
     while !truncated {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         let Some((dir, depth)) = stack.pop() else {
             break;
         };
@@ -628,6 +648,7 @@ fn scan_tree_bounded(root: &Path, show_hidden: bool) -> (Vec<ExplorerEntry>, boo
         Vec::new(),
         vec![(root.to_path_buf(), 0)],
         HashSet::new(),
+        None,
     )
 }
 

@@ -510,14 +510,20 @@ const MAX_MATH_DEPTH: usize = 128;
 impl RgbaCanvas {
     pub fn new(logical_w: f32, logical_h: f32, scale: f32, bg: [u8; 4]) -> Self {
         let mut eff_scale = scale.max(0.1);
-        let mut w = ((logical_w * eff_scale).ceil() as u32).clamp(1, 8192);
-        let mut h = ((logical_h * eff_scale).ceil() as u32).clamp(1, 8192);
+        let safe_lw = logical_w.max(1.0);
+        let safe_lh = logical_h.max(1.0);
+        let raw_pixels = (safe_lw as f64 * eff_scale as f64) * (safe_lh as f64 * eff_scale as f64);
+        if raw_pixels > MAX_CANVAS_PIXELS as f64 {
+            let factor = (MAX_CANVAS_PIXELS as f64 / raw_pixels).sqrt() as f32;
+            eff_scale = (eff_scale * factor).max(0.05);
+        }
+        let mut w = ((safe_lw * eff_scale).ceil() as u32).clamp(1, 8192);
+        let mut h = ((safe_lh * eff_scale).ceil() as u32).clamp(1, 8192);
         let pixels = (w as u64).saturating_mul(h as u64);
         if pixels > MAX_CANVAS_PIXELS {
             let factor = (MAX_CANVAS_PIXELS as f64 / pixels as f64).sqrt() as f32;
-            eff_scale = (eff_scale * factor).max(0.05);
-            w = ((logical_w * eff_scale).ceil() as u32).clamp(1, 8192);
-            h = ((logical_h * eff_scale).ceil() as u32).clamp(1, 8192);
+            w = ((w as f32 * factor).floor() as u32).clamp(1, 8192);
+            h = ((h as f32 * factor).floor() as u32).clamp(1, 8192);
         }
         let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let mut data = vec![0u8; byte_len];
@@ -1073,10 +1079,19 @@ impl<'a> Parser<'a> {
                 Some(Token::Sup) => {
                     self.next();
                     let arg = self.parse_arg_or_atom();
-                    sup = Some(match sup {
-                        Some(prev) => MathNode::Row(vec![prev, arg]),
-                        None => arg,
-                    });
+                    match &mut sup {
+                        Some(MathNode::Row(items)) => {
+                            if items.len() < 1024 {
+                                items.push(arg);
+                            }
+                        }
+                        Some(_) => {
+                            if let Some(prev) = sup.take() {
+                                sup = Some(MathNode::Row(vec![prev, arg]));
+                            }
+                        }
+                        None => sup = Some(arg),
+                    }
                 }
                 Some(Token::Char('\'')) => {
                     let mut count = 0usize;
@@ -1095,10 +1110,19 @@ impl<'a> Parser<'a> {
                         style: MathFontStyle::Roman,
                         kind: MathAtomKind::Ord,
                     };
-                    sup = Some(match sup {
-                        Some(prev) => MathNode::Row(vec![prev, p_node]),
-                        None => p_node,
-                    });
+                    match &mut sup {
+                        Some(MathNode::Row(items)) => {
+                            if items.len() < 1024 {
+                                items.push(p_node);
+                            }
+                        }
+                        Some(_) => {
+                            if let Some(prev) = sup.take() {
+                                sup = Some(MathNode::Row(vec![prev, p_node]));
+                            }
+                        }
+                        None => sup = Some(p_node),
+                    }
                 }
                 Some(Token::Cmd(c)) if c == "limits" => {
                     self.next();
@@ -2613,8 +2637,19 @@ fn layout_node(
             }
         }
         MathNode::Matrix { env, rows } => {
-            let num_rows = rows.len().max(1);
-            let num_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+            const MAX_MATRIX_DIM: usize = 128;
+            const MAX_MATRIX_CELLS: usize = 4_096;
+            let mut num_rows = rows.len().clamp(1, MAX_MATRIX_DIM);
+            let num_cols = rows
+                .iter()
+                .take(num_rows)
+                .map(|r| r.len())
+                .max()
+                .unwrap_or(1)
+                .clamp(1, MAX_MATRIX_DIM);
+            if num_rows.saturating_mul(num_cols) > MAX_MATRIX_CELLS {
+                num_rows = (MAX_MATRIX_CELLS / num_cols).max(1);
+            }
             let cell_fs = if num_rows > 2 {
                 (fs * 0.90).max(9.0)
             } else {
@@ -2626,7 +2661,7 @@ fn layout_node(
             let mut row_asc = vec![cell_fs * 0.72; num_rows];
             let mut row_desc = vec![cell_fs * 0.20; num_rows];
 
-            for (r_idx, row) in rows.iter().enumerate() {
+            for (r_idx, row) in rows.iter().take(num_rows).enumerate() {
                 let mut laid_cells = Vec::with_capacity(num_cols);
                 for (c_idx, col_w) in col_widths.iter_mut().enumerate().take(num_cols) {
                     let cell = row.get(c_idx).unwrap_or(&MathNode::Empty);
@@ -3381,5 +3416,28 @@ mod tests {
         assert!(cache.entries.len() >= cap / 2);
         assert!(cache.get(key0, expr0).is_some());
         assert!(cache.get(extra_key, extra).is_some());
+    }
+
+    #[test]
+    fn chained_superscripts_huge_matrix_and_canvas_bounds_stay_safe() {
+        let chained = format!("x{}", "^1".repeat(5_000));
+        let ast = parse_latex_math(&chained);
+        let lay = layout_math(&ast, 16.0, true);
+        assert!(lay.width > 0.0);
+        let plain = math_to_plain_text(&chained);
+        assert!(plain.starts_with('x'));
+
+        let big_mat = format!("{}{}", "a&".repeat(500), r"a\\".repeat(500));
+        let mat_ast = parse_latex_math(&big_mat);
+        let mat_lay = layout_math(&mat_ast, 16.0, true);
+        assert!(mat_lay.width > 0.0);
+
+        let canvas = RgbaCanvas::new(100_000.0, 100_000.0, 2.0, [255, 255, 255, 255]);
+        assert!(
+            (canvas.width as u64) * (canvas.height as u64) <= MAX_CANVAS_PIXELS,
+            "canvas {}x{} exceeded MAX_CANVAS_PIXELS",
+            canvas.width,
+            canvas.height
+        );
     }
 }

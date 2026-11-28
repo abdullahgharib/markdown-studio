@@ -26,9 +26,10 @@ const MAX_GIF_TEXTURE_DIM: u32 = 1280;
 const MAX_PENDING_IMAGE_JOBS: usize = 256;
 const MAX_IMAGE_CACHE_ENTRIES: usize = 512;
 const MAX_IMAGE_VRAM_CACHE_BYTES: usize = 256 * 1024 * 1024;
-const LOCAL_STAT_TTL: Duration = Duration::from_secs(2);
+const LOCAL_STAT_TTL: Duration = Duration::from_secs(5);
 const REMOTE_RETRY_TTL: Duration = Duration::from_secs(60);
 const ASYNC_IMAGE_BYTES_THRESHOLD: u64 = 256 * 1024;
+const SYNC_SVG_BYTES_THRESHOLD: u64 = 64 * 1024;
 
 #[derive(Clone)]
 pub(super) struct DecodedFrame {
@@ -115,13 +116,9 @@ pub(super) fn image_dimensions_within_limit(width: u32, height: u32) -> bool {
 static SVG_FONTDB_READY: AtomicBool = AtomicBool::new(false);
 
 fn system_svg_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
-    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    Arc::clone(FONTDB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        SVG_FONTDB_READY.store(true, Ordering::Release);
-        Arc::new(db)
-    }))
+    let db = crate::ui::fonts::shared_system_fontdb();
+    SVG_FONTDB_READY.store(true, Ordering::Release);
+    db
 }
 
 fn looks_like_svg(bytes: &[u8], hint_name: &str) -> bool {
@@ -954,7 +951,9 @@ pub(super) fn load_cached_image_state(
         .is_some_and(|e| {
             e.eq_ignore_ascii_case("gif")
                 || e.eq_ignore_ascii_case("svgz")
-                || (e.eq_ignore_ascii_case("svg") && !SVG_FONTDB_READY.load(Ordering::Acquire))
+                || (e.eq_ignore_ascii_case("svg")
+                    && (!SVG_FONTDB_READY.load(Ordering::Acquire)
+                        || file_len > SYNC_SVG_BYTES_THRESHOLD))
         });
     let (frames, total_duration, vram_bytes, pending_rx, result_state, repaint_after) =
         if !is_async_only_ext && file_len <= ASYNC_IMAGE_BYTES_THRESHOLD {

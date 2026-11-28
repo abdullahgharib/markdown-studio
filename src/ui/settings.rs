@@ -622,11 +622,43 @@ pub(crate) fn parse_json_string_at(s: &str) -> Option<(String, &str)> {
 }
 
 pub(crate) fn find_json_value_slice<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = raw.find(&needle)?;
-    let after_key = &raw[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    Some(after_key[colon + 1..].trim_start())
+    let bytes = raw.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let start = i + 1;
+            if start + key_bytes.len() < bytes.len()
+                && &bytes[start..start + key_bytes.len()] == key_bytes
+                && bytes[start + key_bytes.len()] == b'"'
+            {
+                let mut j = start + key_bytes.len() + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    return Some(raw[j + 1..].trim_start());
+                }
+            }
+            in_string = true;
+        }
+        i += 1;
+    }
+    None
 }
 
 pub(crate) fn extract_bool_field(raw: &str, key: &str) -> Option<bool> {
@@ -859,5 +891,15 @@ mod tests {
         assert!((clamped.ui_font_size - 16.0).abs() < 0.01);
         assert!((clamped.editor_font_size - 11.0).abs() < 0.01);
         assert!((clamped.reader_font_size - 28.0).abs() < 0.01);
+
+        // Embedded key-like text inside string values must never hijack find_json_value_slice
+        let tricky = r#"{
+            "ui_font_name": "fake \"dark_mode\": true, \"ui_font_size\": 11",
+            "dark_mode": false,
+            "ui_font_size": 15.0
+        }"#;
+        let parsed_tricky = AppSettings::from_json_str(tricky);
+        assert!(!parsed_tricky.dark_mode);
+        assert!((parsed_tricky.ui_font_size - 15.0).abs() < 0.01);
     }
 }

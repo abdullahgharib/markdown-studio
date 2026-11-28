@@ -8333,6 +8333,8 @@ fn test_updates_tab_top_bar_badge_and_skip_version() {
             name: "Markdown-Studio-windows-x86_64.exe".to_string(),
             download_url: "https://github.com/abdullahgharib/markdown-studio/releases/download/v9.9.0/Markdown-Studio-windows-x86_64.exe".to_string(),
             size: 12_582_912,
+            sha256_hex: None,
+            checksum_url: None,
         }),
     });
 
@@ -8410,5 +8412,25 @@ fn test_updates_tab_top_bar_badge_and_skip_version() {
     assert!(
         !find_rendered_text_shapes(&restored_out, "↑ v9.9.0").is_empty(),
         "Clearing skipped version must show the top-bar update pill again"
+    );
+}
+
+#[test]
+fn test_bidi_mixed_ltr_runs_and_zwj_render_without_reversing_or_stripping() {
+    let ctx = egui::Context::default();
+    let (_dir, mut app) = new_isolated_app(&ctx);
+    app.dispatch_action(&ctx, ToolbarAction::SetViewMode(ViewMode::Reader));
+    app.buffer = DocumentBuffer::from_str("مرحبا **Hello** *world*\n\n👨‍👩‍👧‍👦 family\n");
+
+    let out = ui_step(&ctx, &mut app, 0.1, vec![]);
+    let ltr_in_rtl = find_rendered_text_shapes(&out, "Hello world");
+    assert!(
+        !ltr_in_rtl.is_empty(),
+        "expected adjacent LTR runs 'Hello world' not reversed in RTL paragraph"
+    );
+    let zwj = find_rendered_text_shapes(&out, "👨‍👩‍👧‍👦");
+    assert!(
+        !zwj.is_empty(),
+        "expected ZWJ emoji preserved intact in Reader galley"
     );
 }

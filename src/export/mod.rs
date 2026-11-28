@@ -10,7 +10,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
@@ -44,12 +44,7 @@ pub(crate) fn is_unc_or_network_path(path: &Path) -> bool {
 }
 
 fn export_svg_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
-    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    Arc::clone(FONTDB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    }))
+    crate::ui::fonts::shared_system_fontdb()
 }
 
 fn export_safe_svg_href_resolver() -> resvg::usvg::ImageHrefResolver<'static> {
@@ -262,7 +257,7 @@ fn decode_bounded_raster(bytes: &[u8], max_dim: u32) -> Option<image::RgbaImage>
 }
 
 /// Safely loads and downscales a local image (`<= 64 MiB`, `<= 64 MP`, confined to `base_dir`,
-/// supporting PNG/JPEG/GIF/WebP/TIFF/BMP and SVG/SVGZ) for PDF/DOCX export.
+/// supporting PNG/JPEG/GIF/WebP/TIFF and SVG/SVGZ) for PDF/DOCX export.
 pub(crate) fn load_safe_export_rgba(
     raw_url: &str,
     base_dir: Option<&Path>,
@@ -305,7 +300,7 @@ pub(crate) fn load_safe_export_web_image(
         ImageFormat::Jpeg => Some(("image/jpeg", bytes)),
         ImageFormat::Gif => Some(("image/gif", bytes)),
         ImageFormat::WebP => Some(("image/webp", bytes)),
-        ImageFormat::Bmp | ImageFormat::Tiff => {
+        ImageFormat::Tiff => {
             let rgba = decode_bounded_raster(&bytes, max_svg_dim)?;
             let mut png = Cursor::new(Vec::new());
             DynamicImage::ImageRgba8(rgba)
@@ -474,6 +469,7 @@ impl BackgroundExporter {
                             )
                             .and_then(|()| {
                                 if cancel_ref.load(Ordering::Acquire) {
+                                    let _ = std::fs::remove_file(&path);
                                     Err("Export cancelled".to_string())
                                 } else {
                                     Ok((format!("Saved PDF: {}", path.display()), Some(path)))
@@ -503,6 +499,7 @@ impl BackgroundExporter {
                             )
                             .and_then(|()| {
                                 if cancel_ref.load(Ordering::Acquire) {
+                                    let _ = std::fs::remove_file(&path);
                                     Err("Export cancelled".to_string())
                                 } else {
                                     Ok((format!("Saved PDF: {}", path.display()), Some(path)))
@@ -530,6 +527,7 @@ impl BackgroundExporter {
                             )
                             .and_then(|()| {
                                 if cancel_ref.load(Ordering::Acquire) {
+                                    let _ = std::fs::remove_file(&path);
                                     Err("Export cancelled".to_string())
                                 } else {
                                     Ok((format!("Saved Word document: {}", path.display()), Some(path)))
@@ -558,6 +556,7 @@ impl BackgroundExporter {
                             )
                             .and_then(|()| {
                                 if cancel_ref.load(Ordering::Acquire) {
+                                    let _ = std::fs::remove_file(&path);
                                     Err("Export cancelled".to_string())
                                 } else {
                                     Ok((format!("Saved HTML: {}", path.display()), Some(path)))
@@ -567,7 +566,13 @@ impl BackgroundExporter {
                         ExportTarget::Json { path, source_path } => {
                             let tx_prog = ev_tx.clone();
                             let mut last_pct = -1i32;
-                            let rope_ref = rope_for_json.as_ref().expect("rope kept for JSON");
+                            let Some(rope_ref) = rope_for_json.as_ref() else {
+                                let _ = ev_tx.send(ExportEvent::Failed {
+                                    error: "Internal error: missing rope for JSON export".to_string(),
+                                });
+                                notify();
+                                continue;
+                            };
                             json::export_json_to_file_from_rope(
                                 &blocks,
                                 &req.title,
@@ -586,7 +591,14 @@ impl BackgroundExporter {
                                     }
                                 },
                             )
-                            .map(|()| (format!("Saved JSON: {}", path.display()), Some(path)))
+                            .and_then(|()| {
+                                if cancel_ref.load(Ordering::Acquire) {
+                                    let _ = std::fs::remove_file(&path);
+                                    Err("Export cancelled".to_string())
+                                } else {
+                                    Ok((format!("Saved JSON: {}", path.display()), Some(path)))
+                                }
+                            })
                         }
                         ExportTarget::Print { spool_only } => {
                             let tx_prog = ev_tx.clone();
@@ -609,7 +621,10 @@ impl BackgroundExporter {
                                 },
                             ) {
                                 Ok(spool_path) => {
-                                    if spool_only {
+                                    if cancel_ref.load(Ordering::Acquire) {
+                                        let _ = std::fs::remove_file(&spool_path);
+                                        Err("Print cancelled".to_string())
+                                    } else if spool_only {
                                         Ok((
                                             format!("Created spool PDF: {}", spool_path.display()),
                                             Some(spool_path),
@@ -648,13 +663,18 @@ impl BackgroundExporter {
                                 },
                             ) {
                                 Ok(spool_path) => {
-                                    let _ = ev_tx.send(ExportEvent::Progress {
-                                        fraction: 0.9,
-                                        stage: "Sending print job to printer...".to_string(),
-                                    });
-                                    notify();
-                                    print::dispatch_to_os_printer_with_options(&spool_path, &opts)
-                                        .map(|msg| (msg, Some(spool_path)))
+                                    if cancel_ref.load(Ordering::Acquire) {
+                                        let _ = std::fs::remove_file(&spool_path);
+                                        Err("Print cancelled".to_string())
+                                    } else {
+                                        let _ = ev_tx.send(ExportEvent::Progress {
+                                            fraction: 0.9,
+                                            stage: "Sending print job to printer...".to_string(),
+                                        });
+                                        notify();
+                                        print::dispatch_to_os_printer_with_options(&spool_path, &opts)
+                                            .map(|msg| (msg, Some(spool_path)))
+                                    }
                                 }
                                 Err(e) => Err(e),
                             }

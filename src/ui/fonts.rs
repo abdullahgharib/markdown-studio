@@ -27,12 +27,21 @@ struct CandidateFaces {
     bold_index: u32,
 }
 
+/// Returns the process-wide `fontdb` database initialized once on first use.
+pub fn shared_system_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    }))
+}
+
 /// Enumerates all installed TrueType/OpenType/TTC fonts on the system cleanly once per process.
 pub fn installed_system_fonts() -> &'static [SystemFontEntry] {
     static CATALOG: OnceLock<Vec<SystemFontEntry>> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
+        let db = shared_system_fontdb();
 
         let mut by_family: HashMap<String, CandidateFaces> = HashMap::new();
         for face in db.faces() {

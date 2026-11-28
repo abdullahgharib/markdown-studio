@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use rustc_hash::{FxHashMap, FxHasher};
 
 use super::LinkTarget;
+use crate::document::unicode::MultilineBidiMap;
 use crate::export::ir::InlineRun;
 use crate::ui::settings::{FontPreference, LineSpacing};
 use crate::ui::theme::ThemeMode;
@@ -35,6 +36,7 @@ pub(super) struct CachedGalley {
     pub galley: Arc<egui::Galley>,
     pub link_spans: Arc<Vec<GalleyLinkSpan>>,
     pub logical_text: Option<Arc<str>>,
+    pub bidi_map: Option<Arc<MultilineBidiMap>>,
     pub last_tick: u64,
 }
 
@@ -164,10 +166,14 @@ impl ReaderGalleyCache {
             evict_oldest_half(&mut self.entries, Self::max_entries(), |e| e.last_tick);
         }
         self.tick = self.tick.wrapping_add(1);
+        let bidi_map = logical_text
+            .as_deref()
+            .map(|s| Arc::new(MultilineBidiMap::new(s)));
         let entry = CachedGalley {
             galley,
             link_spans,
             logical_text,
+            bidi_map,
             last_tick: self.tick,
         };
         self.entries.insert(key, entry.clone());

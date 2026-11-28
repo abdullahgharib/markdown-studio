@@ -601,8 +601,12 @@ impl MarkdownApp {
             || self.block_index.doc_id != self.doc_id
     }
 
+    fn should_sync_ast(&self) -> bool {
+        self.view_mode != ViewMode::Source || self.outline_open
+    }
+
     fn sync_ast_if_needed(&mut self) {
-        if self.ast_needs_sync() {
+        if self.should_sync_ast() && self.ast_needs_sync() {
             self.last_parsed_doc_id = self.doc_id;
             self.last_parsed_buf_id = self.buffer.buf_id();
             self.last_parsed_version = self.buffer.version;
@@ -4113,11 +4117,11 @@ impl MarkdownApp {
                 }
             });
 
-        if self.ast_needs_sync() {
+        if self.should_sync_ast() && self.ast_needs_sync() {
             self.sync_ast_if_needed();
             ctx.request_repaint();
         }
-        if self.block_index.version != self.buffer.version {
+        if self.should_sync_ast() && self.block_index.version != self.buffer.version {
             // AST worker pushes immediate repaints via Context; keep a gentle fallback timer.
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -4717,10 +4721,15 @@ impl MarkdownApp {
         if plain_text.is_empty() {
             return;
         }
-        let html = crate::export::html::render_clipboard_html_fragment(markdown_source);
+        const MAX_RICH_HTML_BYTES: usize = 512 * 1024;
+        let html = if markdown_source.len() <= MAX_RICH_HTML_BYTES {
+            crate::export::html::render_clipboard_html_fragment(markdown_source)
+        } else {
+            String::new()
+        };
         self.last_copied_text = Some(plain_text.clone());
         self.last_copied_html = (!html.is_empty()).then_some(html.clone());
-        if self.open_external_links_with_os {
+        if self.open_external_links_with_os && !html.is_empty() {
             // Avoid calling `ctx.copy_text(...)` on success so eframe does not overwrite `CF_HTML` at frame end.
             if !crate::document::clipboard::write_os_clipboard_rich(&plain_text, &html) {
                 ctx.copy_text(plain_text);
@@ -4730,14 +4739,25 @@ impl MarkdownApp {
         }
     }
 
+    fn lazy_select_all_plain(&self) -> Option<String> {
+        if self.buffer.len_bytes() > 32_000 {
+            return None;
+        }
+        let plain = if !self.ast_needs_sync() {
+            VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks)
+        } else {
+            markdown_to_plain_text(&self.buffer.as_string())
+        };
+        (!plain.is_empty()).then_some(plain)
+    }
+
     /// Selects all rendered document text in Reader mode.
     pub fn select_all_in_reader(&mut self) {
-        let plain = markdown_to_plain_text(&self.buffer.as_string());
         self.reader_state.reader_sel_all = true;
         self.reader_state.reader_sel_anchor = None;
         self.reader_state.reader_sel_focus = None;
         self.reader_state.reader_sel_dragging = false;
-        self.reader_state.reader_selected_text = (!plain.is_empty()).then_some(plain);
+        self.reader_state.reader_selected_text = self.lazy_select_all_plain();
     }
 
     /// Selects the entire document in WYSIWYG mode (Word/Notepad-style full-document selection).
@@ -4750,12 +4770,11 @@ impl MarkdownApp {
             self.buffer.selection_anchor = Some(0);
             self.buffer.cursor_char = total;
             self.buffer.cache_current_selection();
-            let plain = markdown_to_plain_text(&self.buffer.as_string());
             self.reader_state.reader_sel_all = true;
             self.reader_state.reader_sel_anchor = None;
             self.reader_state.reader_sel_focus = None;
             self.reader_state.reader_sel_dragging = false;
-            self.reader_state.reader_selected_text = (!plain.is_empty()).then_some(plain);
+            self.reader_state.reader_selected_text = self.lazy_select_all_plain();
         } else {
             self.buffer.set_cursor(0, false);
             self.reader_state.clear_reader_selection();
@@ -4840,8 +4859,16 @@ impl MarkdownApp {
 
         if evs.copy {
             let sel_md = self.buffer.selected_text();
-            let plain = markdown_to_plain_text(&sel_md);
             if !sel_md.is_empty() {
+                let plain = if let Some(cached) = self.reader_state.reader_selected_text.clone() {
+                    cached
+                } else if self.reader_state.reader_sel_all && !self.ast_needs_sync() {
+                    VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks)
+                } else if sel_md.len() <= 512 * 1024 {
+                    markdown_to_plain_text(&sel_md)
+                } else {
+                    sel_md.clone()
+                };
                 self.copy_rich_to_clipboard(ctx, plain, &sel_md);
             }
             return;
@@ -4849,8 +4876,16 @@ impl MarkdownApp {
 
         if evs.cut {
             let sel_md = self.buffer.selected_text();
-            let plain = markdown_to_plain_text(&sel_md);
             if !sel_md.is_empty() {
+                let plain = if let Some(cached) = self.reader_state.reader_selected_text.clone() {
+                    cached
+                } else if self.reader_state.reader_sel_all && !self.ast_needs_sync() {
+                    VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks)
+                } else if sel_md.len() <= 512 * 1024 {
+                    markdown_to_plain_text(&sel_md)
+                } else {
+                    sel_md.clone()
+                };
                 self.copy_rich_to_clipboard(ctx, plain, &sel_md);
             }
             self.buffer.remove(sel.clone());
@@ -5055,7 +5090,12 @@ impl MarkdownApp {
             }
             ContextMenuAction::Copy => {
                 if read_only {
-                    if let Some(txt) = self.reader_state.reader_selected_text.clone()
+                    let txt_opt = self.reader_state.reader_selected_text.clone().or_else(|| {
+                        (self.reader_state.reader_sel_all && !self.ast_needs_sync())
+                            .then(|| VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks))
+                            .filter(|s| !s.is_empty())
+                    });
+                    if let Some(txt) = txt_opt
                         && !txt.is_empty()
                     {
                         let md = self
@@ -5071,33 +5111,52 @@ impl MarkdownApp {
                         let txt = self.buffer.selected_text();
                         self.copy_rich_to_clipboard(ctx, txt.clone(), &txt);
                         self.exporter.status_text = "Copied selection".to_string();
-                    } else if let Some(txt) = self.reader_state.reader_selected_text.clone()
-                        && !txt.is_empty()
-                    {
-                        let md = self
-                            .reader_state
-                            .selected_markdown_for_copy(&self.buffer)
-                            .unwrap_or_else(|| txt.clone());
-                        self.copy_rich_to_clipboard(ctx, txt, &md);
-                        self.exporter.status_text = "Copied selection".to_string();
+                    } else {
+                        let txt_opt = self.reader_state.reader_selected_text.clone().or_else(|| {
+                            (self.reader_state.reader_sel_all && !self.ast_needs_sync())
+                                .then(|| VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks))
+                                .filter(|s| !s.is_empty())
+                        });
+                        if let Some(txt) = txt_opt
+                            && !txt.is_empty()
+                        {
+                            let md = self
+                                .reader_state
+                                .selected_markdown_for_copy(&self.buffer)
+                                .unwrap_or_else(|| txt.clone());
+                            self.copy_rich_to_clipboard(ctx, txt, &md);
+                            self.exporter.status_text = "Copied selection".to_string();
+                        }
                     }
                 }
             }
             ContextMenuAction::CopyAsPlainText => {
                 let raw_sel = if read_only {
-                    self.reader_state.reader_selected_text.clone()
+                    self.reader_state.reader_selected_text.clone().or_else(|| {
+                        (self.reader_state.reader_sel_all && !self.ast_needs_sync())
+                            .then(|| VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks))
+                            .filter(|s| !s.is_empty())
+                    })
                 } else {
                     self.buffer.restore_cached_selection();
                     if self.buffer.selection_range().is_some() {
                         Some(self.buffer.selected_text())
                     } else {
-                        self.reader_state.reader_selected_text.clone()
+                        self.reader_state.reader_selected_text.clone().or_else(|| {
+                            (self.reader_state.reader_sel_all && !self.ast_needs_sync())
+                                .then(|| VirtualReaderState::blocks_to_plain_text(&self.block_index.blocks))
+                                .filter(|s| !s.is_empty())
+                        })
                     }
                 };
                 if let Some(raw) = raw_sel
                     && !raw.is_empty()
                 {
-                    let plain = markdown_to_plain_text(&raw);
+                    let plain = if raw.len() <= 512 * 1024 {
+                        markdown_to_plain_text(&raw)
+                    } else {
+                        raw
+                    };
                     ctx.copy_text(plain.clone());
                     self.last_copied_text = Some(plain);
                     self.last_copied_html = None;

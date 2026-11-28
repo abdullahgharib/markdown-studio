@@ -38,6 +38,8 @@ pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
     pub size: u64,
+    pub sha256_hex: Option<String>,
+    pub checksum_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +101,7 @@ enum UpdateEvent {
 
 enum CheckOutcome {
     UpToDate(String),
-    Available(ReleaseInfo),
+    Available(Box<ReleaseInfo>),
 }
 
 struct DownloadErr {
@@ -257,6 +259,7 @@ impl UpdateManager {
                             }
                         }
                         Ok(CheckOutcome::Available(info)) => {
+                            let info = *info;
                             let ver = info.version.clone();
                             self.status = UpdateStatus::Available(info);
                             if !silent {
@@ -736,6 +739,18 @@ fn updater_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+fn updater_download_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .user_agent(format!("MarkdownStudio/{APP_VERSION}"))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
 fn fetch_trusted_text(url: &str, max_bytes: u64, accept_header: Option<&str>) -> Result<String, String> {
     let agent = updater_agent();
     let mut current = url.trim().to_string();
@@ -813,7 +828,7 @@ fn fetch_latest_release_checked() -> Result<CheckOutcome, String> {
     {
         info.body = notes;
     }
-    Ok(CheckOutcome::Available(info))
+    Ok(CheckOutcome::Available(Box::new(info)))
 }
 
 /// Parses the GitHub Releases API JSON response without pulling in `serde`.
@@ -878,7 +893,12 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo, String> {
     let assets = assets_slice
         .map(parse_release_assets_array)
         .unwrap_or_default();
-    let asset = select_platform_asset(&assets, std::env::consts::OS);
+    let mut asset = select_platform_asset(&assets, std::env::consts::OS);
+    if let Some(ref mut chosen) = asset
+        && chosen.checksum_url.is_none()
+    {
+        chosen.checksum_url = find_checksum_asset_url(&assets, &chosen.name);
+    }
 
     Ok(ReleaseInfo {
         tag_name,
@@ -916,11 +936,18 @@ fn parse_release_assets_array(arr_slice: &str) -> Vec<ReleaseAsset> {
                     digits.parse::<u64>().ok()
                 })
                 .unwrap_or(0);
+            let sha256_hex = extract_str_field(obj, "digest").and_then(|d| {
+                let hex = d.trim().strip_prefix("sha256:")?;
+                (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then(|| hex.to_ascii_lowercase())
+            });
             if !name.is_empty() && is_trusted_github_url(&download_url) {
                 out.push(ReleaseAsset {
                     name,
                     download_url,
                     size,
+                    sha256_hex,
+                    checksum_url: None,
                 });
             }
             rest = &rest[end_idx + 1..];
@@ -931,11 +958,45 @@ fn parse_release_assets_array(arr_slice: &str) -> Vec<ReleaseAsset> {
     out
 }
 
+fn find_checksum_asset_url(assets: &[ReleaseAsset], target_name: &str) -> Option<String> {
+    let per_asset = format!("{target_name}.sha256");
+    if let Some(a) = assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&per_asset))
+    {
+        return Some(a.download_url.clone());
+    }
+    assets
+        .iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low == "sha256sums.txt"
+                || low == "sha256sums"
+                || (low.starts_with("sha256sums") && low.ends_with(".txt"))
+        })
+        .map(|a| a.download_url.clone())
+}
+
 pub fn select_platform_asset(assets: &[ReleaseAsset], target_os: &str) -> Option<ReleaseAsset> {
-    let exact_name = match target_os {
-        "windows" => "Markdown-Studio-windows-x86_64.exe",
-        "linux" => "Markdown-Studio-linux-x86_64.tar.gz",
-        "macos" => "Markdown-Studio-macos-universal.tar.gz",
+    select_platform_asset_for_arch(assets, target_os, std::env::consts::ARCH)
+}
+
+pub fn select_platform_asset_for_arch(
+    assets: &[ReleaseAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<ReleaseAsset> {
+    let arch_tag = match target_arch {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        other => other,
+    };
+    let exact_name = match (target_os, arch_tag) {
+        ("windows", "x86_64") => "Markdown-Studio-windows-x86_64.exe",
+        ("windows", "aarch64") => "Markdown-Studio-windows-aarch64.exe",
+        ("linux", "x86_64") => "Markdown-Studio-linux-x86_64.tar.gz",
+        ("linux", "aarch64") => "Markdown-Studio-linux-aarch64.tar.gz",
+        ("macos", "x86_64" | "aarch64") => "Markdown-Studio-macos-universal.tar.gz",
         _ => return None,
     };
     if let Some(exact) = assets.iter().find(|a| a.name.eq_ignore_ascii_case(exact_name)) {
@@ -945,10 +1006,17 @@ pub fn select_platform_asset(assets: &[ReleaseAsset], target_os: &str) -> Option
         .iter()
         .find(|a| {
             let low = a.name.to_ascii_lowercase();
+            if low.ends_with(".sha256") {
+                return false;
+            }
             match target_os {
-                "windows" => low.ends_with(".exe") && low.contains("windows"),
-                "linux" => low.ends_with(".tar.gz") && low.contains("linux"),
-                "macos" => low.ends_with(".tar.gz") && low.contains("macos"),
+                "windows" => low.ends_with(".exe") && low.contains("windows") && low.contains(arch_tag),
+                "linux" => low.ends_with(".tar.gz") && low.contains("linux") && low.contains(arch_tag),
+                "macos" => {
+                    low.ends_with(".tar.gz")
+                        && low.contains("macos")
+                        && (low.contains("universal") || low.contains(arch_tag))
+                }
                 _ => false,
             }
         })
@@ -1025,7 +1093,7 @@ fn download_update_to_temp(
         }
     }
 
-    let agent = updater_agent();
+    let agent = updater_download_agent();
     let mut current = asset.download_url.clone();
     let resp = {
         let mut final_resp = None;
@@ -1126,6 +1194,35 @@ fn download_update_to_temp(
         });
     }
 
+    let expected_sha256 = if let Some(ref hex) = asset.sha256_hex {
+        Some(hex.clone())
+    } else if let Some(ref sum_url) = asset.checksum_url {
+        let sum_text = fetch_trusted_text(sum_url, 256 * 1024, None).map_err(|msg| DownloadErr {
+            message: format!("Failed to fetch SHA-256 checksum manifest: {msg}"),
+            open_releases_fallback: true,
+        })?;
+        let parsed = parse_sha256sums_for_asset(&sum_text, &asset.name).ok_or_else(|| DownloadErr {
+            message: format!("SHA-256 checksum entry missing for {}", asset.name),
+            open_releases_fallback: true,
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(&raw_bytes);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(DownloadErr {
+                message: format!(
+                    "SHA-256 checksum verification failed for {} (expected {expected}, got {actual}).",
+                    asset.name
+                ),
+                open_releases_fallback: true,
+            });
+        }
+    }
+
     let exec_bytes = if asset.name.to_ascii_lowercase().ends_with(".tar.gz") {
         extract_binary_from_tar_gz(&raw_bytes).map_err(|msg| DownloadErr {
             message: msg,
@@ -1135,9 +1232,10 @@ fn download_update_to_temp(
         raw_bytes
     };
 
-    if !validate_executable_magic(&exec_bytes, std::env::consts::OS) {
+    if !validate_executable_for_arch(&exec_bytes, std::env::consts::OS, std::env::consts::ARCH) {
         return Err(DownloadErr {
-            message: "Downloaded update file failed executable header verification.".to_string(),
+            message: "Downloaded update file failed executable header or architecture verification."
+                .to_string(),
             open_releases_fallback: true,
         });
     }
@@ -1184,6 +1282,179 @@ pub fn validate_executable_magic(bytes: &[u8], target_os: &str) -> bool {
     }
 }
 
+/// Verifies both executable magic header and CPU architecture machine fields when full headers are present.
+pub fn validate_executable_for_arch(bytes: &[u8], target_os: &str, target_arch: &str) -> bool {
+    if !validate_executable_magic(bytes, target_os) {
+        return false;
+    }
+    match target_os {
+        "windows" => {
+            if bytes.len() < 64 {
+                return false;
+            }
+            let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+            let Some(coff_end) = pe_off.checked_add(6) else {
+                return false;
+            };
+            if coff_end > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+                return false;
+            }
+            let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
+            match target_arch {
+                "x86_64" | "amd64" => machine == 0x8664,
+                "aarch64" | "arm64" => machine == 0xAA64,
+                "x86" => machine == 0x014C,
+                _ => false,
+            }
+        }
+        "linux" => {
+            if bytes.len() < 20 {
+                return false;
+            }
+            let e_machine = if bytes[5] == 2 {
+                u16::from_be_bytes([bytes[18], bytes[19]])
+            } else {
+                u16::from_le_bytes([bytes[18], bytes[19]])
+            };
+            match target_arch {
+                "x86_64" | "amd64" => e_machine == 0x003E,
+                "aarch64" | "arm64" => e_machine == 0x00B7,
+                _ => false,
+            }
+        }
+        "macos" => {
+            // Universal fat header (0xCAFEBABE / 0xBEBAFECA) supports both architectures.
+            matches!(&bytes[..4], [0xCA, 0xFE, 0xBA, 0xBE] | [0xBE, 0xBA, 0xFE, 0xCA]) || {
+                if bytes.len() < 8 {
+                    return false;
+                }
+                let cputype = if bytes[..4] == [0xFE, 0xED, 0xFA, 0xCF] {
+                    u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+                } else {
+                    u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+                };
+                match target_arch {
+                    "x86_64" | "amd64" => cputype == 0x0100_0007,
+                    "aarch64" | "arm64" => cputype == 0x0100_000C,
+                    _ => false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Parses a `SHA256SUMS` or `<asset>.sha256` file for `asset_name`.
+pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let mut single_hash: Option<String> = None;
+    let mut line_count = 0usize;
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        line_count += 1;
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let lower_hash = hash.to_ascii_lowercase();
+        if let Some(file_part) = parts.next() {
+            let clean = file_part.trim_start_matches('*');
+            let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            if base.eq_ignore_ascii_case(asset_name) {
+                return Some(lower_hash);
+            }
+        } else {
+            single_hash = Some(lower_hash);
+        }
+    }
+    if line_count == 1 {
+        single_hash
+    } else {
+        None
+    }
+}
+
+/// Zero-dependency FIPS 180-4 SHA-256 digest returned as lowercase hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        let next = [a, b, c, d, e, f, g, hh];
+        for (slot, delta) in h.iter_mut().zip(next) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
 /// Extracts the `markdown_studio` binary payload from a `.tar.gz` archive in memory.
 pub fn extract_binary_from_tar_gz(tar_gz_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut decoder = GzDecoder::new(tar_gz_bytes);
@@ -1198,14 +1469,16 @@ pub fn extract_binary_from_tar_gz(tar_gz_bytes: &[u8]) -> Result<Vec<u8>, String
     }
 
     let mut offset = 0usize;
-    let mut fallback: Option<Vec<u8>> = None;
+    let mut gnu_long_name: Option<String> = None;
     while offset + 512 <= tar_bytes.len() {
         let header = &tar_bytes[offset..offset + 512];
         offset += 512;
         if header.iter().all(|&b| b == 0) {
             break;
         }
-        let name_raw = read_c_str(&header[0..100]);
+        let name_raw = gnu_long_name
+            .take()
+            .unwrap_or_else(|| read_c_str(&header[0..100]));
         let size = parse_tar_octal(&header[124..136])
             .ok_or_else(|| "Corrupt tar entry size in update archive.".to_string())?;
         let typeflag = header[156];
@@ -1216,17 +1489,22 @@ pub fn extract_binary_from_tar_gz(tar_gz_bytes: &[u8]) -> Result<Vec<u8>, String
         let payload = &tar_bytes[offset..offset + size];
         offset += aligned;
 
+        if typeflag == b'L' {
+            let long_str = String::from_utf8_lossy(payload)
+                .trim_end_matches('\0')
+                .to_string();
+            gnu_long_name = Some(long_str);
+            continue;
+        }
+
         if typeflag == b'0' || typeflag == 0 {
-            let base = name_raw.rsplit('/').next().unwrap_or(&name_raw);
+            let base = name_raw.rsplit(['/', '\\']).next().unwrap_or(&name_raw);
             if base == "markdown_studio" || base == "markdown_studio.exe" {
                 return Ok(payload.to_vec());
             }
-            if fallback.is_none() && !payload.is_empty() {
-                fallback = Some(payload.to_vec());
-            }
         }
     }
-    fallback.ok_or_else(|| "Update archive did not contain an executable binary.".to_string())
+    Err("Update archive did not contain the markdown_studio executable.".to_string())
 }
 
 fn read_c_str(slice: &[u8]) -> String {
@@ -1488,5 +1766,78 @@ mod tests {
 
         let extracted = extract_binary_from_tar_gz(&gz).unwrap();
         assert_eq!(extracted, payload);
+    }
+
+    #[test]
+    fn arch_selection_header_validation_sha256_and_strict_tar_reject_mismatches() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "Markdown-Studio-linux-x86_64.tar.gz".into(),
+                download_url: "https://github.com/a/b/releases/download/v1/linux.tar.gz".into(),
+                size: 100,
+                sha256_hex: None,
+                checksum_url: None,
+            },
+            ReleaseAsset {
+                name: "Markdown-Studio-windows-x86_64.exe".into(),
+                download_url: "https://github.com/a/b/releases/download/v1/win.exe".into(),
+                size: 100,
+                sha256_hex: None,
+                checksum_url: None,
+            },
+            ReleaseAsset {
+                name: "Markdown-Studio-macos-universal.tar.gz".into(),
+                download_url: "https://github.com/a/b/releases/download/v1/mac.tar.gz".into(),
+                size: 100,
+                sha256_hex: None,
+                checksum_url: None,
+            },
+        ];
+        assert!(select_platform_asset_for_arch(&assets, "linux", "x86_64").is_some());
+        assert!(select_platform_asset_for_arch(&assets, "linux", "aarch64").is_none());
+        assert!(select_platform_asset_for_arch(&assets, "windows", "aarch64").is_none());
+        assert!(select_platform_asset_for_arch(&assets, "macos", "aarch64").is_some());
+
+        // PE x86_64 vs aarch64 header validation
+        let mut pe = vec![0u8; 128];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        pe[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(validate_executable_for_arch(&pe, "windows", "x86_64"));
+        assert!(!validate_executable_for_arch(&pe, "windows", "aarch64"));
+
+        // ELF x86_64 vs aarch64 header validation
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[5] = 1; // little endian
+        elf[18..20].copy_from_slice(&0x003Eu16.to_le_bytes());
+        assert!(validate_executable_for_arch(&elf, "linux", "x86_64"));
+        assert!(!validate_executable_for_arch(&elf, "linux", "aarch64"));
+
+        // SHA-256 NIST vector for "abc"
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Markdown-Studio-linux-x86_64.tar.gz\n";
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "Markdown-Studio-linux-x86_64.tar.gz").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        // Tarball containing only LICENSE must be rejected
+        let license = b"AGPLv3 license text";
+        let mut tar = vec![0u8; 1024];
+        tar[..7].copy_from_slice(b"LICENSE");
+        let size_oct = format!("{:011o}\0", license.len());
+        tar[124..136].copy_from_slice(size_oct.as_bytes());
+        tar[156] = b'0';
+        tar[512..512 + license.len()].copy_from_slice(license);
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(extract_binary_from_tar_gz(&gz).is_err());
     }
 }

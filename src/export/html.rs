@@ -166,7 +166,14 @@ fn write_block_attrs<W: Write>(
                 Some("align-right")
             }
         }
-        BlockAlignment::Start | BlockAlignment::Left => None,
+        BlockAlignment::Start => None,
+        BlockAlignment::Left => {
+            if direction == TextDirection::Rtl {
+                Some("align-left")
+            } else {
+                None
+            }
+        }
     };
     if let Some(cls) = align_cls {
         write!(w, " class=\"{cls}\"")?;

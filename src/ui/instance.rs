@@ -642,9 +642,20 @@ impl SingleInstanceServer {
                 continue;
             };
             let Some(info) = parse_peer_window_info(&raw) else {
+                let _ = std::fs::remove_file(&p);
                 continue;
             };
-            if info.nonce == self.nonce || info.minimized {
+            if info.nonce == self.nonce {
+                continue;
+            }
+            let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+            if let Err(err) = TcpStream::connect_timeout(&addr, Duration::from_millis(25))
+                && err.kind() == io::ErrorKind::ConnectionRefused
+            {
+                let _ = std::fs::remove_file(&p);
+                continue;
+            }
+            if info.minimized {
                 continue;
             }
             peers.push(info);

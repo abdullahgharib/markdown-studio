@@ -615,6 +615,8 @@ struct PreprocessState {
     active_math_block: Option<(usize, &'static str)>,
     failed_dollar_until: usize,
     failed_bracket_until: usize,
+    in_list_or_footnote: bool,
+    prev_was_blank: bool,
 }
 
 fn line_has_reference_or_footnote_def(trimmed: &str) -> bool {
@@ -704,7 +706,18 @@ fn process_line_for_ir<'a, F>(
         }
     } else {
         let after_ws = rest.trim_start_matches([' ', '\t']);
-        if !is_list_marker_start(after_ws) {
+        let is_blank = after_ws.is_empty();
+        let is_list_or_fn_start = is_list_marker_start(after_ws)
+            || (after_ws.starts_with("[^") && after_ws.contains("]:"));
+        let starts_indented = rest.starts_with('\t') || rest.starts_with("    ");
+
+        if is_list_or_fn_start {
+            state.in_list_or_footnote = true;
+        } else if !is_blank && !starts_indented && state.prev_was_blank {
+            state.in_list_or_footnote = false;
+        }
+
+        if !is_list_or_fn_start && !(state.in_list_or_footnote && starts_indented) {
             loop {
                 if let Some(after_tab) = rest.strip_prefix('\t') {
                     extra_indent = extra_indent.saturating_add(1);
@@ -717,6 +730,7 @@ fn process_line_for_ir<'a, F>(
                 }
             }
         }
+        state.prev_was_blank = is_blank;
         let trimmed = rest.trim_start_matches(' ');
         let trimmed_both = rest.trim();
         let normalize_line = |s: &'a str| -> Cow<'a, str> {
@@ -2076,6 +2090,87 @@ fn format_cell_inlines<'a>(cell_node: &'a AstNode<'a>, opts: &Options<'_>) -> St
     s
 }
 
+fn sanitize_table_cell_for_parse(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'\n' => {
+                out.push(' ');
+                i += 1;
+            }
+            b'\r' => {
+                i += 1;
+            }
+            b'\\' => {
+                out.push('\\');
+                i += 1;
+                if i < len {
+                    let ch_len = raw[i..].chars().next().map_or(1, char::len_utf8);
+                    out.push_str(&raw[i..i + ch_len]);
+                    i += ch_len;
+                }
+            }
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(rel_close) = find_exact_backtick_run(&raw[i + ticks..], ticks) {
+                    let end = i + ticks + rel_close + ticks;
+                    for ch in raw[i..end].chars() {
+                        if ch == '\n' {
+                            out.push(' ');
+                        } else if ch != '\r' {
+                            out.push(ch);
+                        }
+                    }
+                    i = end;
+                } else {
+                    out.push_str(&raw[i..i + ticks]);
+                    i += ticks;
+                }
+            }
+            b'|' => {
+                out.push_str("\\|");
+                i += 1;
+            }
+            _ => {
+                let ch_len = raw[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&raw[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+fn append_dummy_footnote_defs(src: &str) -> String {
+    let mut defs = String::new();
+    let mut rest = src;
+    while let Some(pos) = rest.find("[^") {
+        let after = &rest[pos + 2..];
+        if let Some(close) = after.find(']') {
+            let id = &after[..close];
+            if !id.is_empty()
+                && !id.contains(['\n', '\r', ' ', '\t', '['])
+                && !after[close + 1..].starts_with(':')
+            {
+                defs.push_str("\n\n[^");
+                defs.push_str(id);
+                defs.push_str("]: .");
+            }
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    if defs.is_empty() {
+        src.to_string()
+    } else {
+        format!("{src}{defs}")
+    }
+}
+
 fn clone_ast<'a, 'b>(arena: &'a Arena<AstNode<'a>>, src: &'b AstNode<'b>) -> &'a AstNode<'a> {
     let cloned = arena.alloc(Node::new(RefCell::new(Ast::new(
         src.data.borrow().value.clone(),
@@ -2152,9 +2247,10 @@ pub fn build_table_markdown(
                 cell_node.append(txt);
                 continue;
             }
-            let sanitized = raw.replace('\n', " ").replace('|', "\\|");
+            let sanitized = sanitize_table_cell_for_parse(raw);
             if !sanitized.is_empty() {
-                let cell_doc = parse_document(&arena, &sanitized, &opts);
+                let parse_src = append_dummy_footnote_defs(&sanitized);
+                let cell_doc = parse_document(&arena, &parse_src, &opts);
                 if let Some(first_child) = cell_doc.first_child() {
                     if matches!(first_child.data.borrow().value, NodeValue::Paragraph) {
                         for inline in first_child.children() {

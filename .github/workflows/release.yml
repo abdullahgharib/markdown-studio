@@ -24,12 +24,17 @@ jobs:
             asset: |
               Markdown-Studio-windows-x86_64.zip
               Markdown-Studio-windows-x86_64.exe
+              Markdown-Studio-windows-x86_64.exe.sha256
           - os: ubuntu-latest
             target: linux-x86_64
-            asset: Markdown-Studio-linux-x86_64.tar.gz
+            asset: |
+              Markdown-Studio-linux-x86_64.tar.gz
+              Markdown-Studio-linux-x86_64.tar.gz.sha256
           - os: macos-latest
             target: macos-universal
-            asset: Markdown-Studio-macos-universal.tar.gz
+            asset: |
+              Markdown-Studio-macos-universal.tar.gz
+              Markdown-Studio-macos-universal.tar.gz.sha256
 
     steps:
       - name: Checkout repository
@@ -69,6 +74,8 @@ jobs:
           Copy-Item target\release\markdown_studio.exe "Markdown-Studio-${{ matrix.target }}.exe"
           Copy-Item LICENSE "dist\LICENSE"
           Compress-Archive -Path "dist\*" -DestinationPath "Markdown-Studio-${{ matrix.target }}.zip"
+          $hash = (Get-FileHash "Markdown-Studio-${{ matrix.target }}.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Markdown-Studio-${{ matrix.target }}.exe" | Out-File -Encoding ascii -NoNewline "Markdown-Studio-${{ matrix.target }}.exe.sha256"
 
       - name: Build Linux release
         if: runner.os == 'Linux'
@@ -78,6 +85,7 @@ jobs:
           cp target/release/markdown_studio dist/markdown_studio
           cp LICENSE dist/LICENSE
           tar -czf "Markdown-Studio-${{ matrix.target }}.tar.gz" -C dist .
+          sha256sum "Markdown-Studio-${{ matrix.target }}.tar.gz" > "Markdown-Studio-${{ matrix.target }}.tar.gz.sha256"
 
       - name: Build macOS universal release
         if: runner.os == 'macOS'
@@ -92,6 +100,7 @@ jobs:
             -output dist/markdown_studio
           cp LICENSE dist/LICENSE
           tar -czf "Markdown-Studio-${{ matrix.target }}.tar.gz" -C dist .
+          shasum -a 256 "Markdown-Studio-${{ matrix.target }}.tar.gz" > "Markdown-Studio-${{ matrix.target }}.tar.gz.sha256"
 
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2

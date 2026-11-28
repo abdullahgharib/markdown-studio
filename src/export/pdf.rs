@@ -149,6 +149,30 @@ fn read_first_font_bytes(candidates: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
+fn find_fontdb_face_bytes(
+    db: &resvg::usvg::fontdb::Database,
+    families: &[resvg::usvg::fontdb::Family<'_>],
+    bold: bool,
+    italic: bool,
+) -> Option<Vec<u8>> {
+    let query = resvg::usvg::fontdb::Query {
+        families,
+        weight: if bold {
+            resvg::usvg::fontdb::Weight::BOLD
+        } else {
+            resvg::usvg::fontdb::Weight::NORMAL
+        },
+        stretch: resvg::usvg::fontdb::Stretch::Normal,
+        style: if italic {
+            resvg::usvg::fontdb::Style::Italic
+        } else {
+            resvg::usvg::fontdb::Style::Normal
+        },
+    };
+    let id = db.query(&query)?;
+    db.with_face_data(id, |data, _| data.to_vec())
+}
+
 fn cached_pdf_font_bytes() -> &'static CachedPdfFontBytes {
     static FONT_CACHE: OnceLock<CachedPdfFontBytes> = OnceLock::new();
     FONT_CACHE.get_or_init(|| {
@@ -208,12 +232,35 @@ fn cached_pdf_font_bytes() -> &'static CachedPdfFontBytes {
                 mono: read_first_font_bytes(&mono_candidates),
             }
         } else {
-            CachedPdfFontBytes {
-                regular: None,
-                bold: None,
-                italic: None,
-                bold_italic: None,
-                mono: None,
+            let db = crate::ui::fonts::shared_system_fontdb();
+            let sans_fams = [
+                resvg::usvg::fontdb::Family::Name("DejaVu Sans"),
+                resvg::usvg::fontdb::Family::Name("Liberation Sans"),
+                resvg::usvg::fontdb::Family::Name("Noto Sans"),
+                resvg::usvg::fontdb::Family::SansSerif,
+            ];
+            let mono_fams = [
+                resvg::usvg::fontdb::Family::Name("DejaVu Sans Mono"),
+                resvg::usvg::fontdb::Family::Name("Liberation Mono"),
+                resvg::usvg::fontdb::Family::Monospace,
+            ];
+            let fb_reg = find_fontdb_face_bytes(&db, &sans_fams, false, false);
+            if fb_reg.is_some() {
+                CachedPdfFontBytes {
+                    regular: fb_reg,
+                    bold: find_fontdb_face_bytes(&db, &sans_fams, true, false),
+                    italic: find_fontdb_face_bytes(&db, &sans_fams, false, true),
+                    bold_italic: find_fontdb_face_bytes(&db, &sans_fams, true, true),
+                    mono: find_fontdb_face_bytes(&db, &mono_fams, false, false),
+                }
+            } else {
+                CachedPdfFontBytes {
+                    regular: None,
+                    bold: None,
+                    italic: None,
+                    bold_italic: None,
+                    mono: None,
+                }
             }
         }
     })
@@ -1100,11 +1147,26 @@ fn render_runs_with_images(
             return;
         }
         let lines = wrap_runs(buf, max_w, font_pt, force_bold, unicode);
-        for line in &lines {
+        let line_count = lines.len();
+        for (li, line) in lines.iter().enumerate() {
             pdf.ensure_space(line_h);
             let line_w = measure_line_width_mm(line, font_pt, force_bold);
-            let line_x = aligned_line_x(left, max_w, line_w, alignment, direction);
-            draw_styled_line(
+            let is_justified = alignment == BlockAlignment::Justify
+                && li + 1 < line_count
+                && line.len() > 1
+                && line_w > max_w * 0.40
+                && line_w < max_w;
+            let justify_extra_mm = if is_justified {
+                (max_w - line_w) / (line.len() - 1) as f32
+            } else {
+                0.0
+            };
+            let line_x = if is_justified {
+                left
+            } else {
+                aligned_line_x(left, max_w, line_w, alignment, direction)
+            };
+            draw_styled_line_spaced(
                 pdf,
                 line,
                 line_x,
@@ -1113,6 +1175,7 @@ fn render_runs_with_images(
                 force_bold,
                 muted,
                 direction,
+                justify_extra_mm,
             );
             pdf.y_mm -= line_h;
         }
@@ -1399,6 +1462,7 @@ fn render_block(pdf: &mut PdfCursor, block: &DocBlock, indent_mm: f32, in_quote:
             start,
             items,
             indent_level,
+            direction,
             ..
         } => {
             let extra_indent = *indent_level as f32 * 8.0;
@@ -1409,6 +1473,7 @@ fn render_block(pdf: &mut PdfCursor, block: &DocBlock, indent_mm: f32, in_quote:
                 items,
                 indent_mm + extra_indent,
                 in_quote,
+                *direction,
             );
             pdf.y_mm -= 2.0;
         }
@@ -1486,9 +1551,15 @@ fn render_list(
     items: &[ListItem],
     indent_mm: f32,
     in_quote: bool,
+    direction: TextDirection,
 ) {
-    let marker_x = pdf.content_left_mm + indent_mm + 2.0;
-    let body_indent = indent_mm + 7.0;
+    let is_rtl = direction == TextDirection::Rtl;
+    let marker_x = if is_rtl {
+        pdf.content_right_mm - indent_mm - 5.0
+    } else {
+        pdf.content_left_mm + indent_mm + 2.0
+    };
+    let body_indent = if is_rtl { indent_mm } else { indent_mm + 7.0 };
 
     for (idx, item) in items.iter().enumerate() {
         pdf.ensure_space(6.0);
@@ -1566,9 +1637,14 @@ fn render_list(
         if item.blocks.is_empty() {
             pdf.y_mm -= 5.0;
         } else {
+            let prev_right = pdf.content_right_mm;
+            if is_rtl {
+                pdf.content_right_mm = (prev_right - 7.0).max(pdf.content_left_mm + 30.0);
+            }
             for b in &item.blocks {
                 render_block(pdf, b, body_indent, in_quote);
             }
+            pdf.content_right_mm = prev_right;
         }
     }
 }
@@ -1651,12 +1727,35 @@ fn render_table(
                 );
 
                 let align = alignments.get(c).copied().unwrap_or(TableAlign::None);
+                let cell_plain = runs_to_plain_text(
+                    if is_header {
+                        header.get(c).map(|v| v.as_slice()).unwrap_or(&[])
+                    } else {
+                        &[]
+                    },
+                );
+                let _ = cell_plain;
                 for (li, line_seg) in cell_lines.iter().enumerate() {
+                    let line_dir = if line_seg
+                        .iter()
+                        .any(|s| crate::document::unicode::detect_paragraph_direction(&s.run.text) == TextDirection::Rtl)
+                    {
+                        TextDirection::Rtl
+                    } else {
+                        TextDirection::Ltr
+                    };
                     let text_w = measure_line_width_mm(line_seg, font_pt, is_header);
                     let text_x = match align {
                         TableAlign::Center => cx + ((col_w - text_w) * 0.5).max(pad_x),
                         TableAlign::Right => (cx + col_w - pad_x - text_w).max(cx + pad_x),
-                        _ => cx + pad_x,
+                        TableAlign::Left => cx + pad_x,
+                        TableAlign::None => {
+                            if line_dir == TextDirection::Rtl {
+                                (cx + col_w - pad_x - text_w).max(cx + pad_x)
+                            } else {
+                                cx + pad_x
+                            }
+                        }
                     };
                     let text_y = top_y - pad_y - font_pt * PT_TO_MM - li as f32 * line_h;
                     draw_styled_line(
@@ -1667,7 +1766,7 @@ fn render_table(
                         font_pt,
                         is_header,
                         false,
-                        TextDirection::Ltr,
+                        line_dir,
                     );
                 }
             }
@@ -1720,7 +1819,7 @@ fn classify_pdf_link_target(run: &InlineRun) -> Option<PdfLinkTarget> {
         .trim_start_matches('<')
         .trim_end_matches('>')
         .trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
     if let Some(anchor) = raw.strip_prefix('#') {
@@ -1750,6 +1849,31 @@ fn draw_styled_line(
     force_bold: bool,
     muted: bool,
     direction: TextDirection,
+) {
+    draw_styled_line_spaced(
+        pdf,
+        line,
+        start_x,
+        baseline_y,
+        font_pt,
+        force_bold,
+        muted,
+        direction,
+        0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_line_spaced(
+    pdf: &mut PdfCursor,
+    line: &[StyledSegment],
+    start_x: f32,
+    baseline_y: f32,
+    font_pt: f32,
+    force_bold: bool,
+    muted: bool,
+    direction: TextDirection,
+    extra_gap_mm: f32,
 ) {
     let mut x = start_x;
     let ordered: Vec<&StyledSegment> = if direction == TextDirection::Rtl {
@@ -1854,7 +1978,7 @@ fn draw_styled_line(
                 });
             }
 
-        x += seg.width_mm;
+        x += seg.width_mm + extra_gap_mm;
     }
 }
 

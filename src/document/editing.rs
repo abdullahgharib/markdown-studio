@@ -583,6 +583,89 @@ pub fn toggle_strikethrough(buf: &mut DocumentBuffer) {
 }
 
 pub fn toggle_inline_code(buf: &mut DocumentBuffer) {
+    buf.restore_cached_selection();
+    if let Some(raw_sel) = buf.selection_range() {
+        let s_line = buf.char_to_line(raw_sel.start);
+        let e_line = buf.char_to_line(raw_sel.end.saturating_sub(1).max(raw_sel.start));
+        if s_line == e_line {
+            let line_start = buf.line_to_char(s_line);
+            let line_str = buf.line_text(s_line);
+            let content_abs_start = line_start + content_start_col(&line_str);
+            if raw_sel.end > content_abs_start {
+                let clamped_start = raw_sel.start.max(content_abs_start);
+                let trimmed = trim_selection_whitespace(buf, clamped_start..raw_sel.end);
+                if trimmed.start < trimmed.end {
+                    let sel = snap_range_to_graphemes(buf, trimmed);
+                    let selected = buf.rope().slice(sel.clone()).to_string();
+                    if selected.contains('`') {
+                        // 1) Unwrap if selection itself includes matching multi-backtick fence
+                        let open_bt = selected.bytes().take_while(|&b| b == b'`').count();
+                        let close_bt = selected.bytes().rev().take_while(|&b| b == b'`').count();
+                        if open_bt > 0
+                            && open_bt == close_bt
+                            && selected.len() >= open_bt * 2
+                        {
+                            let mut inner = &selected[open_bt..selected.len() - close_bt];
+                            if inner.starts_with(' ') && inner.ends_with(' ') && inner.len() >= 2 {
+                                inner = &inner[1..inner.len() - 1];
+                            }
+                            let inner_owned = inner.to_string();
+                            let inner_len = inner_owned.chars().count();
+                            let start = sel.start;
+                            buf.replace_range(sel, &inner_owned);
+                            buf.selection_anchor = Some(start);
+                            buf.cursor_char = start + inner_len;
+                            buf.cache_current_selection();
+                            return;
+                        }
+                        // 2) Unwrap if surrounding buffer text has matching multi-backtick fence (with optional space pad)
+                        let line_end_abs = line_start + line_str.chars().count();
+                        let before_sel = buf.rope().slice(line_start..sel.start).to_string();
+                        let after_sel = buf.rope().slice(sel.end..line_end_abs).to_string();
+                        let before_trimmed = before_sel.strip_suffix(' ').unwrap_or(&before_sel);
+                        let after_trimmed = after_sel.strip_prefix(' ').unwrap_or(&after_sel);
+                        let left_bt = before_trimmed.bytes().rev().take_while(|&b| b == b'`').count();
+                        let right_bt = after_trimmed.bytes().take_while(|&b| b == b'`').count();
+                        let pad_l = usize::from(before_sel.ends_with(' ') && after_sel.starts_with(' '));
+                        if left_bt > 0 && left_bt == right_bt {
+                            let rem_start = sel.start - left_bt - pad_l;
+                            let rem_end = sel.end + right_bt + pad_l;
+                            let inner_len = selected.chars().count();
+                            buf.replace_range(rem_start..rem_end, &selected);
+                            buf.selection_anchor = Some(rem_start);
+                            buf.cursor_char = rem_start + inner_len;
+                            buf.cache_current_selection();
+                            return;
+                        }
+                        let mut max_bt = 0usize;
+                        let mut cur_bt = 0usize;
+                        for b in selected.bytes() {
+                            if b == b'`' {
+                                cur_bt += 1;
+                                max_bt = max_bt.max(cur_bt);
+                            } else {
+                                cur_bt = 0;
+                            }
+                        }
+                        let fence = "`".repeat(max_bt + 1);
+                        let pad = if selected.starts_with('`') || selected.ends_with('`') {
+                            " "
+                        } else {
+                            ""
+                        };
+                        let wrapped = format!("{fence}{pad}{selected}{pad}{fence}");
+                        let inner_len = selected.chars().count();
+                        let new_start = sel.start + fence.len() + pad.len();
+                        buf.replace_range(sel, &wrapped);
+                        buf.selection_anchor = Some(new_start);
+                        buf.cursor_char = new_start + inner_len;
+                        buf.cache_current_selection();
+                        return;
+                    }
+                }
+            }
+        }
+    }
     toggle_inline_wrap(buf, "`");
 }
 
@@ -1112,7 +1195,28 @@ pub fn set_code_block_language(
     let new_chars = replacement.chars().count();
     let delta = new_chars as isize - old_chars as isize;
 
-    buf.replace_range(range.clone(), &replacement);
+    let close_pair = if fence_char == '$' {
+        let mut found_close: Option<(usize, String)> = None;
+        for line_idx in (open_line + 1)..buf.len_lines() {
+            let candidate = buf.line_text(line_idx);
+            let trimmed = candidate.trim();
+            if trimmed == "$$" {
+                let lead = candidate.len() - candidate.trim_start().len();
+                found_close = Some((line_idx, format!("{}```", " ".repeat(lead))));
+                break;
+            }
+        }
+        found_close
+    } else {
+        None
+    };
+
+    if let Some((close_line_idx, close_repl)) = close_pair {
+        let close_range = buf.line_range_chars(close_line_idx, close_line_idx);
+        buf.replace_ranges_atomic(vec![(range.clone(), replacement), (close_range, close_repl)]);
+    } else {
+        buf.replace_range(range.clone(), &replacement);
+    }
 
     let len_after = buf.len_chars();
     let map_pos = |pos: usize| -> usize {
@@ -1624,32 +1728,54 @@ pub fn toggle_task_checkbox_at_line(buf: &mut DocumentBuffer, line_idx: usize) -
     let text = buf.line_text(line_idx);
     let (align, indent_lvl, without_meta) = parse_line_block_meta(&text);
     let meta_prefix = format_line_block_meta(align, indent_lvl);
-    let indent = without_meta.bytes().take_while(|&b| b == b' ').count();
-    let rest = &without_meta[indent..];
 
-    let replacement = if let Some(after) = rest
-        .strip_prefix("- [ ] ")
-        .or_else(|| rest.strip_prefix("* [ ] "))
-        .or_else(|| rest.strip_prefix("+ [ ] "))
+    let mut prefix_end = 0usize;
+    loop {
+        let ws = without_meta[prefix_end..]
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        prefix_end += ws;
+        if without_meta[prefix_end..].starts_with('>')
+            && without_meta[prefix_end + 1..].starts_with([' ', '\t'])
+        {
+            prefix_end += 2;
+        } else {
+            break;
+        }
+    }
+    let lead_prefix = &without_meta[..prefix_end];
+    let rest = &without_meta[prefix_end..];
+
+    let (bullet, rest_after_bullet) = if let Some(r) = rest.strip_prefix("- ") {
+        ('-', r)
+    } else if let Some(r) = rest.strip_prefix("* ") {
+        ('*', r)
+    } else if let Some(r) = rest.strip_prefix("+ ") {
+        ('+', r)
+    } else {
+        return false;
+    };
+
+    let replacement = if let Some(after) = rest_after_bullet
+        .strip_prefix("[ ] ")
+        .or_else(|| (rest_after_bullet == "[ ]").then_some(""))
     {
-        let marker = &rest[..2];
-        Some(format!(
-            "{meta_prefix}{}{marker}[x] {after}",
-            &without_meta[..indent]
-        ))
-    } else if let Some(after) = rest
-        .strip_prefix("- [x] ")
-        .or_else(|| rest.strip_prefix("- [X] "))
-        .or_else(|| rest.strip_prefix("* [x] "))
-        .or_else(|| rest.strip_prefix("* [X] "))
-        .or_else(|| rest.strip_prefix("+ [x] "))
-        .or_else(|| rest.strip_prefix("+ [X] "))
+        if after.is_empty() && rest_after_bullet == "[ ]" {
+            Some(format!("{meta_prefix}{lead_prefix}{bullet} [x]"))
+        } else {
+            Some(format!("{meta_prefix}{lead_prefix}{bullet} [x] {after}"))
+        }
+    } else if let Some(after) = rest_after_bullet
+        .strip_prefix("[x] ")
+        .or_else(|| rest_after_bullet.strip_prefix("[X] "))
+        .or_else(|| (rest_after_bullet == "[x]" || rest_after_bullet == "[X]").then_some(""))
     {
-        let marker = &rest[..2];
-        Some(format!(
-            "{meta_prefix}{}{marker}[ ] {after}",
-            &without_meta[..indent]
-        ))
+        if after.is_empty() && (rest_after_bullet == "[x]" || rest_after_bullet == "[X]") {
+            Some(format!("{meta_prefix}{lead_prefix}{bullet} [ ]"))
+        } else {
+            Some(format!("{meta_prefix}{lead_prefix}{bullet} [ ] {after}"))
+        }
     } else {
         None
     };
@@ -1673,7 +1799,13 @@ pub fn insert_table(buf: &mut DocumentBuffer, total_rows: usize, cols: usize) {
         .collect();
     let alignments = vec![TableAlign::None; cols];
 
-    let table_md = build_table_markdown(&alignments, &header, &rows);
+    let le = buf.line_ending().to_string();
+    let raw_table_md = build_table_markdown(&alignments, &header, &rows);
+    let table_md = if le == "\n" {
+        raw_table_md
+    } else {
+        raw_table_md.replace('\n', &le)
+    };
     let line = buf.char_to_line(buf.cursor_char);
     let current_line_text = buf.line_text(line);
     let mut insertion = String::new();
@@ -1682,20 +1814,24 @@ pub fn insert_table(buf: &mut DocumentBuffer, total_rows: usize, cols: usize) {
         let range = buf.line_range_chars(line, line);
         let leading_newline = line > 0 && !buf.line_text(line - 1).trim().is_empty();
         if leading_newline {
-            insertion.push('\n');
+            insertion.push_str(&le);
         }
         insertion.push_str(&table_md);
-        insertion.push('\n');
+        insertion.push_str(&le);
         let start = range.start;
         buf.replace_range(range, &insertion);
-        buf.set_cursor(start + usize::from(leading_newline), false);
+        buf.set_cursor(
+            start + if leading_newline { le.chars().count() } else { 0 },
+            false,
+        );
     } else {
         let line_end = buf.line_range_chars(line, line).end;
-        insertion.push_str("\n\n");
+        insertion.push_str(&le);
+        insertion.push_str(&le);
         insertion.push_str(&table_md);
-        insertion.push('\n');
+        insertion.push_str(&le);
         buf.insert(line_end, &insertion);
-        buf.set_cursor(line_end + 2, false);
+        buf.set_cursor(line_end + le.chars().count() * 2, false);
     }
 }
 
@@ -1736,7 +1872,13 @@ pub fn apply_table_edit(buf: &mut DocumentBuffer, table: &TableData) {
     }
     let last_line = table.source_lines.end.saturating_sub(1);
     let range = buf.line_range_chars(table.source_lines.start, last_line);
-    let serialized = build_table_markdown(&table.alignments, &table.header, &table.rows);
+    let le = buf.line_ending();
+    let raw_serialized = build_table_markdown(&table.alignments, &table.header, &table.rows);
+    let serialized = if le == "\n" {
+        raw_serialized
+    } else {
+        raw_serialized.replace('\n', le)
+    };
     let start = range.start;
     buf.replace_range(range, &serialized);
     buf.set_cursor(start, false);
@@ -2013,5 +2155,31 @@ mod tests {
             "Updated Shot",
         ));
         assert!(buf_tbl.as_string().contains("| [![Badge](https://example.com/b.svg)](https://example.com) | ![Updated Shot](docs/s.png) |"));
+    }
+
+    #[test]
+    fn phase29_paired_dollar_language_switch_tasks_and_multibacktick_code() {
+        // 1. Switching $$ math block to rust rewrites both opening and closing $$ atomically
+        let mut buf = DocumentBuffer::from_str("$$\nx = 1\n$$\n\nAfter\n");
+        assert!(set_code_block_language(&mut buf, 0, "rust"));
+        assert_eq!(buf.as_string(), "```rust\nx = 1\n```\n\nAfter\n");
+        assert!(buf.undo());
+        assert_eq!(buf.as_string(), "$$\nx = 1\n$$\n\nAfter\n");
+
+        // 2. Quoted, tab-indented, and empty task checkboxes toggle cleanly
+        let mut tbuf = DocumentBuffer::from_str("\t- [ ] Tabbed\n> - [ ] Quoted\n- [ ]\n");
+        assert!(toggle_task_checkbox_at_line(&mut tbuf, 0));
+        assert!(toggle_task_checkbox_at_line(&mut tbuf, 1));
+        assert!(toggle_task_checkbox_at_line(&mut tbuf, 2));
+        assert_eq!(tbuf.as_string(), "\t- [x] Tabbed\n> - [x] Quoted\n- [x]\n");
+
+        // 3. Multi-backtick inline code wrapping when selection contains backticks
+        let mut cbuf = DocumentBuffer::from_str("foo `bar`");
+        cbuf.selection_anchor = Some(0);
+        cbuf.cursor_char = cbuf.len_chars();
+        toggle_inline_code(&mut cbuf);
+        assert_eq!(cbuf.as_string(), "`` foo `bar` ``");
+        toggle_inline_code(&mut cbuf);
+        assert_eq!(cbuf.as_string(), "foo `bar`");
     }
 }

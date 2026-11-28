@@ -365,7 +365,9 @@ fn split_semicolon_statements(line: &str, out: &mut Vec<String>) {
 
 fn parse_css_color(val: &str) -> Option<[u8; 4]> {
     let t = val.trim();
-    if let Some(hex) = t.strip_prefix('#') {
+    if let Some(hex) = t.strip_prefix('#')
+        && hex.is_ascii()
+    {
         if hex.len() == 6 {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
             let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -1435,9 +1437,14 @@ fn build_graph_scene(
         for node in &graph.nodes {
             let mut cur = node.subgraph_id;
             let mut belongs = false;
+            let mut hops = 0usize;
             while let Some(id) = cur {
                 if id == sg_idx {
                     belongs = true;
+                    break;
+                }
+                hops += 1;
+                if hops >= 64 {
                     break;
                 }
                 cur = graph.subgraphs.get(id).and_then(|s| s.parent);
@@ -2414,8 +2421,11 @@ fn build_flowchart_scene(
             continue;
         }
         if let Some(after_sg) = trimmed.strip_prefix("subgraph ") {
+            const MAX_MERMAID_SUBGRAPHS: usize = 256;
             let title = if let Some(b_open) = after_sg.find('[') {
-                if let Some(b_close) = after_sg.rfind(']') {
+                if let Some(b_close) = after_sg.rfind(']')
+                    && b_open < b_close
+                {
                     clean_mermaid_label(&after_sg[b_open + 1..b_close])
                 } else {
                     clean_mermaid_label(after_sg)
@@ -2423,10 +2433,12 @@ fn build_flowchart_scene(
             } else {
                 clean_mermaid_label(after_sg)
             };
-            let parent = sg_stack.last().copied();
-            let sg_id = graph.subgraphs.len();
-            graph.subgraphs.push(SubgraphInfo { title, parent });
-            sg_stack.push(sg_id);
+            if graph.subgraphs.len() < MAX_MERMAID_SUBGRAPHS {
+                let parent = sg_stack.last().copied();
+                let sg_id = graph.subgraphs.len();
+                graph.subgraphs.push(SubgraphInfo { title, parent });
+                sg_stack.push(sg_id);
+            }
             continue;
         }
         if let Some(after_style) = trimmed.strip_prefix("style ") {
@@ -2485,10 +2497,14 @@ fn build_flowchart_scene(
             group_indices.push(ids);
         }
 
-        for k in 0..chain.len().saturating_sub(1) {
+        const MAX_MERMAID_EDGES: usize = 4_096;
+        'edge_emit: for k in 0..chain.len().saturating_sub(1) {
             if let Some(ref edge_info) = chain[k].1 {
                 for &u in &group_indices[k] {
                     for &v in &group_indices[k + 1] {
+                        if graph.edges.len() >= MAX_MERMAID_EDGES {
+                            break 'edge_emit;
+                        }
                         graph.edges.push(GraphEdge {
                             from: u,
                             to: v,
@@ -3630,7 +3646,7 @@ fn build_pie_scene(
         }
         if let Some((lbl_part, val_part)) = trimmed.rsplit_once(':')
             && let Ok(val) = val_part.trim().parse::<f64>()
-                && val > 0.0 {
+                && val.is_finite() && val > 0.0 {
                     slices.push((clean_mermaid_label(lbl_part), val));
                 }
     }
@@ -4635,5 +4651,37 @@ mod tests {
         assert!(cache.entries.len() >= cap / 2);
         assert!(cache.get(key0, code0).is_some());
         assert!(cache.get(extra_key, extra).is_some());
+    }
+
+    #[test]
+    fn malformed_unicode_color_subgraph_edge_blowup_and_pie_inf_never_panic_or_hang() {
+        // Non-ASCII hex color must return None instead of slicing mid-codepoint
+        assert_eq!(parse_css_color("#€"), None);
+        assert_eq!(parse_css_color("#€€"), None);
+        let s1 = compile_mermaid_scene(
+            "flowchart TD\nstyle A fill:#€\nA --> B",
+            DiagramPalette::export_light(),
+        );
+        assert!(!s1.items.is_empty());
+
+        // Reversed brackets in subgraph must not panic
+        let s2 = compile_mermaid_scene(
+            "flowchart TD\nsubgraph ] [\nA --> B\nend",
+            DiagramPalette::export_light(),
+        );
+        assert!(!s2.items.is_empty());
+
+        // Unbounded Cartesian '&' edges must cap cleanly
+        let huge_edges = format!("flowchart TD\n{}A --> {}B", "A&".repeat(1000), "B&".repeat(1000));
+        let s3 = compile_mermaid_scene(&huge_edges, DiagramPalette::export_light());
+        assert!(s3.items.len() < 20_000);
+
+        // Pie inf slice must be ignored cleanly without NaN items
+        let s4 = compile_mermaid_scene("pie\n\"A\" : inf", DiagramPalette::export_light());
+        for it in &s4.items {
+            if let SceneItem::Text { text, .. } = it {
+                assert!(!text.contains("NaN"), "pie produced NaN label: {text}");
+            }
+        }
     }
 }
