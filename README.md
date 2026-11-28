@@ -125,7 +125,7 @@ cargo build --release
 ## Documentation & Internals
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — System architecture diagram, core performance invariants, module map, settings schema, environment variables, and Criterion benchmark results.
-- **[changelog.md](changelog.md)** — Full version history (`v0.1.0` through `v0.8.1`).
+- **[changelog.md](changelog.md)** — Full version history.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Development setup, testing commands, and pull request guidelines.
 
 ---
