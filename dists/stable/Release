@@ -1,0 +1,24 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Sat, 05 Dec 2026 01:14:37 +0000
+Description: Markdown Studio APT Repository
+Label: Markdown Studio
+Origin: Markdown Studio
+Suite: stable
+MD5Sum:
+ 334cdbc9d5e8b68c3201259ad4fb29ba              198 Release
+ 5fd750d61feb9f289819192d90477f74             1029 main/binary-amd64/Packages
+ e61bf4b8bce31ee2c0ced9c2ba72f7f2              653 main/binary-amd64/Packages.gz
+SHA1:
+ 9b0cf9b1b0188eb6e55b99e2ea22485b1e874b35              198 Release
+ 14085e2f8bca2edaba5ffb0b5967531d4a006405             1029 main/binary-amd64/Packages
+ 47f57016d1d2a2d13747c8ca4fe44e8b19a673d8              653 main/binary-amd64/Packages.gz
+SHA256:
+ 121fa4e0871b0f2e226a7e66a1e1c3c68ee71dba006acd792cab0dbfb2cdcf23              198 Release
+ 1ba3ec4932c69ff2c98f5e790c1a5210bc4dd25bb2b05906e55b29c299489f3c             1029 main/binary-amd64/Packages
+ 1b29d2002f81ee8917835a27b08cce05d05a1a3d1e73bc2c7e51caa71ce772aa              653 main/binary-amd64/Packages.gz
+SHA512:
+ f487648d72d06b2517b3cec5711d1a7ede907e6d71cb2c1efc8130e04de5d193223a5e84c348444c199d37ee7e1c8a73d81a924e8b528e8832e188f96365a7cc              198 Release
+ 27d062b65aedb211813b7e88e67ecf0f2e1acedd769c2305e1f38c28dabb34b2bb0828626064608e1cdfe3d7dfb8d9d07b99986c049f55629c4040a668767969             1029 main/binary-amd64/Packages
+ e25670485f83466ea20b547133fc50a15ec8eba94aa830cc4eefe1740f944f7b082e55ea68e77cbb2daaa372f5dc7fa81e4be16c983e625a2212920d4ce50182              653 main/binary-amd64/Packages.gz

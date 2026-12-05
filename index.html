@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Markdown Studio APT Repository</title></head>
+<body>
+  <h1>Markdown Studio APT Repository</h1>
+  <p>Latest release: <code>v0.8.11</code></p>
+  <pre>curl -fsSL https://abdullahgharib.github.io/markdown-studio/public.gpg | sudo gpg --dearmor -o /usr/share/keyrings/markdown-studio-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/markdown-studio-archive-keyring.gpg] https://abdullahgharib.github.io/markdown-studio stable main" | sudo tee /etc/apt/sources.list.d/markdown-studio.list
+sudo apt-get update &amp;&amp; sudo apt-get install markdown-studio</pre>
+</body>
+</html>

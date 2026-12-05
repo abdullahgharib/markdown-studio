@@ -1,0 +1,20 @@
+Package: markdown-studio
+Version: 0.8.11
+Architecture: amd64
+Maintainer: Abdullah Gharib <abdullahgharib@users.noreply.github.com>
+Installed-Size: 27980
+Depends: libc6 (>= 2.35), libgtk-3-0, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0, libssl3, libatk1.0-0, libgdk-pixbuf-2.0-0, libpango-1.0-0, libcairo2, libgl1, libx11-6
+Filename: pool/main/m/markdown-studio/markdown-studio_0.8.11_amd64.deb
+Size: 9908824
+MD5sum: b829dae1b161fd4566614135bafa8fc6
+SHA1: b560124bd61adacf891baf5a5b42bf6606847deb
+SHA256: 1ac85600f075324c8ea62eaf38e96024976315d4a4fb5b8b92d99bfe1fcfb17b
+Section: editors
+Priority: optional
+Homepage: https://github.com/abdullahgharib/markdown-studio
+Description: Ultra-fast native desktop Markdown reader and WYSIWYG studio editor
+ Markdown Studio is a single-binary native Rust desktop Markdown reader,
+ WYSIWYG studio editor, and document exporter featuring 2D LaTeX math,
+ native Mermaid diagrams, Excel-like table formulas, BiDi/RTL support,
+ and zero-dependency PDF/DOCX/HTML5/JSON exports.
+
