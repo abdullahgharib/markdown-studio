@@ -176,47 +176,19 @@ jobs:
             Markdown-Studio-linux-x86_64.tar.gz.sha256
             markdown-studio_*_amd64.deb
 
-  publish-packages:
-    name: Update Package Manifests & APT Repo
-    needs: [build, build-linux]
+  publish-apt:
+    name: Publish APT Repo (gh-pages)
+    needs: [build-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
 
     steps:
-      - name: Checkout main branch
-        uses: actions/checkout@v7
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Download release packaging artifacts
+      - name: Download Linux packaging artifact
         uses: actions/download-artifact@v4
         with:
-          path: _release_artifacts
-
-      - name: Update Scoop and Homebrew manifests on main
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          WIN_SHA="$(awk '{print $1}' _release_artifacts/checksums-windows/Markdown-Studio-windows-x86_64.zip.sha256)"
-          MAC_SHA="$(awk '{print $1}' _release_artifacts/checksums-macos/Markdown-Studio-macos-universal.tar.gz.sha256)"
-          LINUX_SHA="$(awk '{print $1}' _release_artifacts/linux-packaging/Markdown-Studio-linux-x86_64.tar.gz.sha256)"
-
-          python3 packaging/update-manifests.py \
-            --version "$VERSION" \
-            --win-zip-sha256 "$WIN_SHA" \
-            --macos-sha256 "$MAC_SHA" \
-            --linux-sha256 "$LINUX_SHA"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bucket/markdown-studio.json Formula/markdown-studio.rb
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(packaging): update Scoop and Homebrew manifests for v${VERSION} [skip ci]"
-            git push origin HEAD:main
-          else
-            echo "Manifests already up to date."
-          fi
+          name: linux-packaging
+          path: _linux_packaging
 
       - name: Install APT repository tools
         run: |
@@ -229,10 +201,10 @@ jobs:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          DEB_SRC="$(ls _release_artifacts/linux-packaging/markdown-studio_*_amd64.deb | head -n 1)"
+          DEB_SRC="$(ls _linux_packaging/markdown-studio_*_amd64.deb | head -n 1)"
           APT_DIR="$(mktemp -d)"
 
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+          if git ls-remote --exit-code --heads "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages >/dev/null 2>&1; then
             git clone --depth 1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$APT_DIR"
           else
             git init -b gh-pages "$APT_DIR"
@@ -294,3 +266,61 @@ jobs:
               echo "APT repository already up to date."
             fi
           )
+
+  update-manifests:
+    name: Update Scoop & Homebrew Manifests
+    needs: [build, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download release packaging artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: _release_artifacts
+
+      - name: Update Scoop and Homebrew manifests on main (or open PR if protected)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          WIN_SHA="$(awk '{print $1}' _release_artifacts/checksums-windows/Markdown-Studio-windows-x86_64.zip.sha256)"
+          MAC_SHA="$(awk '{print $1}' _release_artifacts/checksums-macos/Markdown-Studio-macos-universal.tar.gz.sha256)"
+          LINUX_SHA="$(awk '{print $1}' _release_artifacts/linux-packaging/Markdown-Studio-linux-x86_64.tar.gz.sha256)"
+
+          python3 packaging/update-manifests.py \
+            --version "$VERSION" \
+            --win-zip-sha256 "$WIN_SHA" \
+            --macos-sha256 "$MAC_SHA" \
+            --linux-sha256 "$LINUX_SHA"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/markdown-studio.json Formula/markdown-studio.rb
+          if git diff --cached --quiet; then
+            echo "Manifests already up to date."
+            exit 0
+          fi
+
+          git commit -m "chore(packaging): update Scoop and Homebrew manifests for v${VERSION} [skip ci]"
+          if git push origin HEAD:main; then
+            echo "Pushed manifest updates directly to main."
+          else
+            BRANCH="chore/packaging-v${VERSION}"
+            git push --force origin "HEAD:refs/heads/${BRANCH}"
+            if ! gh pr view "$BRANCH" >/dev/null 2>&1; then
+              gh pr create \
+                --base main \
+                --head "$BRANCH" \
+                --title "chore(packaging): update Scoop & Homebrew manifests for v${VERSION}" \
+                --body "Automated manifest checksum update for release v${VERSION}."
+            fi
+          fi

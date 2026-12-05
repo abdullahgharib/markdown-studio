@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/abdullahgharib/markdown-studio/releases/download/v0.8.11/Markdown-Studio-windows-x86_64.zip",
-            "hash": "PENDING_RELEASE_SHA256"
+            "hash": "bcd82ce4a63ea365a256394dddb05dc92a6a94c4d4da7a0966dfea9f960bae4a"
         }
     },
     "bin": [
