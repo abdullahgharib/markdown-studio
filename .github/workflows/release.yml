@@ -260,13 +260,16 @@ jobs:
             if [ -n "${APT_GPG_PRIVATE_KEY:-}" ]; then
               echo "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
               KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')"
-              gpg --batch --yes --armor --detach-sign --default-key "$KEY_ID" -o dists/stable/Release.gpg dists/stable/Release
-              gpg --batch --yes --clearsign --default-key "$KEY_ID" -o dists/stable/InRelease dists/stable/Release
+              gpg --batch --yes --pinentry-mode loopback --armor --detach-sign --default-key "$KEY_ID" -o dists/stable/Release.gpg dists/stable/Release
+              gpg --batch --yes --pinentry-mode loopback --clearsign --default-key "$KEY_ID" -o dists/stable/InRelease dists/stable/Release
               gpg --armor --export "$KEY_ID" > public.gpg
-              SOURCE_OPT="[signed-by=/usr/share/keyrings/markdown-studio-archive-keyring.gpg]"
+              INSTALL_SNIPPET='curl -fsSL https://abdullahgharib.github.io/markdown-studio/public.gpg | sudo gpg --dearmor -o /usr/share/keyrings/markdown-studio-archive-keyring.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/markdown-studio-archive-keyring.gpg] https://abdullahgharib.github.io/markdown-studio stable main" | sudo tee /etc/apt/sources.list.d/markdown-studio.list
+          sudo apt-get update &amp;&amp; sudo apt-get install markdown-studio'
             else
               rm -f dists/stable/Release.gpg dists/stable/InRelease public.gpg
-              SOURCE_OPT="[trusted=yes]"
+              INSTALL_SNIPPET='echo "deb [trusted=yes] https://abdullahgharib.github.io/markdown-studio stable main" | sudo tee /etc/apt/sources.list.d/markdown-studio.list
+          sudo apt-get update &amp;&amp; sudo apt-get install markdown-studio'
             fi
 
             cat > index.html <<EOF
@@ -276,8 +279,7 @@ jobs:
           <body>
             <h1>Markdown Studio APT Repository</h1>
             <p>Latest release: <code>v${VERSION}</code></p>
-            <pre>echo "deb ${SOURCE_OPT} https://abdullahgharib.github.io/markdown-studio stable main" | sudo tee /etc/apt/sources.list.d/markdown-studio.list
-          sudo apt-get update &amp;&amp; sudo apt-get install markdown-studio</pre>
+            <pre>${INSTALL_SNIPPET}</pre>
           </body>
           </html>
           EOF

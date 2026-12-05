@@ -99,9 +99,10 @@ brew install markdown-studio
 ```
 
 #### APT (Debian / Ubuntu)
-Install from the hosted APT repository:
+Install from the hosted GPG-signed APT repository:
 ```bash
-echo "deb [trusted=yes] https://abdullahgharib.github.io/markdown-studio stable main" | sudo tee /etc/apt/sources.list.d/markdown-studio.list
+curl -fsSL https://abdullahgharib.github.io/markdown-studio/public.gpg | sudo gpg --dearmor -o /usr/share/keyrings/markdown-studio-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/markdown-studio-archive-keyring.gpg] https://abdullahgharib.github.io/markdown-studio stable main" | sudo tee /etc/apt/sources.list.d/markdown-studio.list
 sudo apt-get update && sudo apt-get install markdown-studio
 ```
 *(Or download `markdown-studio_<version>_amd64.deb` directly from [GitHub Releases](../../releases) and run `sudo apt install ./markdown-studio_<version>_amd64.deb`.)*
