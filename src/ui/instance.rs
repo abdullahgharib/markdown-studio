@@ -21,11 +21,14 @@ pub struct LaunchArgs {
     pub new_window: bool,
     pub handoff_file: Option<PathBuf>,
     pub window_pos: Option<(f32, f32)>,
+    pub show_version: bool,
+    pub show_help: bool,
 }
 
 impl LaunchArgs {
     /// Parses CLI arguments (excluding argv[0]), supporting `--new-window`/`-n`,
-    /// `--handoff <path>`, `--window-pos <x>,<y>`, and positional file paths.
+    /// `--handoff <path>`, `--window-pos <x>,<y>`, `--version`/`-V`, `--help`/`-h`,
+    /// and positional file paths.
     pub fn from_args<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -49,6 +52,14 @@ impl LaunchArgs {
             }
             if s == "--new-window" || s == "-n" {
                 out.new_window = true;
+                continue;
+            }
+            if s == "--version" || s == "-V" {
+                out.show_version = true;
+                continue;
+            }
+            if s == "--help" || s == "-h" {
+                out.show_help = true;
                 continue;
             }
             if let Some(val) = s.strip_prefix("--handoff=") {
@@ -795,6 +806,35 @@ mod tests {
         assert_eq!(
             handoff_implies_new.handoff_file,
             Some(PathBuf::from("tab.handoff"))
+        );
+    }
+
+    #[test]
+    fn launch_args_parses_version_and_help_flags_respecting_double_dash() {
+        let v_long = LaunchArgs::from_args(["--version"]);
+        assert!(v_long.show_version);
+        assert!(!v_long.show_help);
+        assert!(v_long.files.is_empty());
+
+        let v_short = LaunchArgs::from_args(["-V"]);
+        assert!(v_short.show_version);
+        assert!(v_short.files.is_empty());
+
+        let h_long = LaunchArgs::from_args(["--help"]);
+        assert!(h_long.show_help);
+        assert!(!h_long.show_version);
+        assert!(h_long.files.is_empty());
+
+        let h_short = LaunchArgs::from_args(["-h"]);
+        assert!(h_short.show_help);
+        assert!(h_short.files.is_empty());
+
+        let literal_after_dash = LaunchArgs::from_args(["--", "--version", "-h"]);
+        assert!(!literal_after_dash.show_version);
+        assert!(!literal_after_dash.show_help);
+        assert_eq!(
+            literal_after_dash.files,
+            vec![PathBuf::from("--version"), PathBuf::from("-h")]
         );
     }
 

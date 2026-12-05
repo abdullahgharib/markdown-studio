@@ -5,6 +5,16 @@ For architecture, features, shortcuts, and build instructions, see [README.md](R
 
 ---
 
+### `v0.8.11` (2026-12-05) — Scoop, Homebrew, APT & Nix Packaging + CLI Flags
+- **Package Manager Distribution (Issue #5)**:
+  - **Scoop (Windows)**: Added self-hosted Scoop bucket manifest (`bucket/markdown-studio.json`) with `checkver`/`autoupdate` and `markdown-studio` CLI shim + Start Menu shortcut.
+  - **Homebrew (macOS & Linux)**: Added self-hosted Homebrew formula (`Formula/markdown-studio.rb`) supporting macOS Universal and Linux `x86_64` releases.
+  - **APT / Debian & Ubuntu**: Added `.deb` package builder (`packaging/linux/build-deb.sh`) bundling `markdown-studio`, `.desktop` entry (`packaging/linux/markdown-studio.desktop`), and 256×256 icon (`packaging/linux/markdown-studio.png`), plus automated `gh-pages` APT repository publishing in `.github/workflows/release.yml`.
+  - **Nix (Flakes & NixOS)**: Added `flake.nix`, `default.nix`, and `packaging/nix/package.nix` supporting `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`.
+  - **Automated Release Sync**: Updated `.github/workflows/release.yml` and added `packaging/update-manifests.py` so every `v*` tag release attaches `.deb` + `.zip.sha256` assets, updates Scoop & Homebrew manifests on `main`, and publishes the APT repository on `gh-pages`.
+- **CLI Version & Help Flags (`src/ui/instance.rs`, `src/main.rs`)**:
+  - Added `--version` / `-V` and `--help` / `-h` flags to `LaunchArgs` (respecting `--` positional separator).
+
 ### `v0.8.10` (2026-11-29) — Linux Release GLIBC 2.35 Compatibility Fix
 - **Linux Release Compatibility (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**:
   - Fixed `libm.so.6: version 'GLIBC_2.43' not found` (issue #4) on Ubuntu 24.04 LTS and other Linux distributions by building Linux `x86_64` release binaries inside an `ubuntu:22.04` container (`GLIBC <= 2.35`) instead of `ubuntu-latest` (which now resolves to Ubuntu 26.04 / `GLIBC 2.43`).

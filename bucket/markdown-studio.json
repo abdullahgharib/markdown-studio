@@ -1,0 +1,35 @@
+{
+    "version": "0.8.11",
+    "description": "Ultra-fast native desktop Markdown reader, WYSIWYG studio editor, and document exporter in Rust",
+    "homepage": "https://github.com/abdullahgharib/markdown-studio",
+    "license": "AGPL-3.0-or-later",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/abdullahgharib/markdown-studio/releases/download/v0.8.11/Markdown-Studio-windows-x86_64.zip",
+            "hash": "PENDING_RELEASE_SHA256"
+        }
+    },
+    "bin": [
+        [
+            "Markdown Studio.exe",
+            "markdown-studio"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "Markdown Studio.exe",
+            "Markdown Studio"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/abdullahgharib/markdown-studio/releases/download/v$version/Markdown-Studio-windows-x86_64.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}

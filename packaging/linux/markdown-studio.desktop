@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Markdown Studio
+Comment=Ultra-fast native desktop Markdown reader, WYSIWYG studio editor, and document exporter
+Exec=markdown-studio %F
+Icon=markdown-studio
+Terminal=false
+Type=Application
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/x-markdown;text/plain;
+StartupNotify=true
+Keywords=markdown;editor;wysiwyg;notes;writing;latex;mermaid;
